@@ -231,7 +231,7 @@ type cooldownClaudeTestExecutor struct {
 
 func (*cooldownClaudeTestExecutor) Identifier() string { return "claude" }
 
-func TestClaudeCooldownMessagesRoute_PassthroughUnifiedRateLimitHeaders(t *testing.T) {
+func TestClaudeCooldownMessagesRoute_UnifiedRateLimitHeaders(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	chunks := make(chan coreexecutor.StreamChunk)
 	close(chunks)
@@ -254,6 +254,7 @@ func TestClaudeCooldownMessagesRoute_PassthroughUnifiedRateLimitHeaders(t *testi
 			Signals: map[string]string{
 				"Anthropic-Ratelimit-Unified-Status":    "rejected",
 				"Anthropic-Ratelimit-Unified-5h-Status": "rejected",
+				"Anthropic-Ratelimit-Unified-Debug":     "upstream-only",
 				"Anthropic-Ratelimit-Unified-Reset":     strconv.FormatInt(next.Add(-10*time.Second).Unix(), 10),
 			},
 		},
@@ -292,31 +293,32 @@ func TestClaudeCooldownMessagesRoute_PassthroughUnifiedRateLimitHeaders(t *testi
 					t.Fatalf("Retry-After = %q, want positive seconds", recorder.Header().Get("Retry-After"))
 				}
 
-				if !passthrough {
-					if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Status"); got != "" {
-						t.Fatalf("passthrough=false leaked Anthropic-Ratelimit-Unified-Status = %q", got)
-					}
-					return
-				}
-
 				if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Status"); got != "rejected" {
 					t.Fatalf("Anthropic-Ratelimit-Unified-Status = %q, want rejected", got)
-				}
-				if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Representative-Claim"); got != "five_hour" {
-					t.Fatalf("Anthropic-Ratelimit-Unified-Representative-Claim = %q, want five_hour", got)
-				}
-				if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Overage-Status"); got != "rejected" {
-					t.Fatalf("Anthropic-Ratelimit-Unified-Overage-Status = %q, want rejected", got)
-				}
-				if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-5h-Status"); got != "rejected" {
-					t.Fatalf("Anthropic-Ratelimit-Unified-5h-Status = %q, want rejected", got)
 				}
 				resetAt, errReset := strconv.ParseInt(recorder.Header().Get("Anthropic-Ratelimit-Unified-Reset"), 10, 64)
 				if errReset != nil || resetAt < before+seconds || resetAt > after+seconds {
 					t.Fatalf("Anthropic-Ratelimit-Unified-Reset = %q, want unix epoch in [%d, %d]", recorder.Header().Get("Anthropic-Ratelimit-Unified-Reset"), before+seconds, after+seconds)
 				}
-				if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-5h-Reset"); got != strconv.FormatInt(resetAt, 10) {
-					t.Fatalf("Anthropic-Ratelimit-Unified-5h-Reset = %q, want %d", got, resetAt)
+				if !passthrough {
+					for key := range recorder.Header() {
+						if strings.HasPrefix(key, "Anthropic-Ratelimit-Unified-") &&
+							key != "Anthropic-Ratelimit-Unified-Status" && key != "Anthropic-Ratelimit-Unified-Reset" {
+							t.Errorf("unexpected unified header with passthrough disabled: %s", key)
+						}
+					}
+					return
+				}
+				for key, want := range map[string]string{
+					"Anthropic-Ratelimit-Unified-Representative-Claim": "five_hour",
+					"Anthropic-Ratelimit-Unified-Overage-Status":       "rejected",
+					"Anthropic-Ratelimit-Unified-5h-Status":            "rejected",
+					"Anthropic-Ratelimit-Unified-5h-Reset":             strconv.FormatInt(resetAt, 10),
+					"Anthropic-Ratelimit-Unified-Debug":                "upstream-only",
+				} {
+					if got := recorder.Header().Get(key); got != want {
+						t.Errorf("%s = %q, want %q", key, got, want)
+					}
 				}
 			})
 		}

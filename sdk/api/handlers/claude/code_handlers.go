@@ -656,10 +656,15 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 		}
 	}
 	passthroughHeaders := handlers.PassthroughHeadersEnabled(h.CurrentConfig())
+	// Claude Code needs the synthesized status and reset even with passthrough disabled.
 	var suppressClaudeUnified bool
-	if msg != nil && msg.Error != nil && status == http.StatusTooManyRequests && passthroughHeaders {
+	if msg != nil && msg.Error != nil && status == http.StatusTooManyRequests {
 		var claudeCooldownHeaders http.Header
-		claudeCooldownHeaders, suppressClaudeUnified = coreauth.ClaudeCooldownHeaders(msg.Error, retryAfter)
+		if passthroughHeaders {
+			claudeCooldownHeaders, suppressClaudeUnified = coreauth.ClaudeCooldownHeaders(msg.Error, retryAfter)
+		} else {
+			claudeCooldownHeaders = coreauth.ClaudeSynthesizedCooldownHeaders(msg.Error, retryAfter)
+		}
 		for key, values := range claudeCooldownHeaders {
 			c.Writer.Header().Del(key)
 			for _, value := range values {

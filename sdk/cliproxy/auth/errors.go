@@ -697,6 +697,16 @@ func (e *partialPoolRateLimitError) Unwrap() error {
 // the Retry-After value already computed from SafeResponseHeaders so both
 // headers use the same snapshot and never skew across a second boundary.
 func ClaudeCooldownHeaders(err error, retryAfter string) (http.Header, bool) {
+	return claudeCooldownHeaders(err, retryAfter, true)
+}
+
+// ClaudeSynthesizedCooldownHeaders reports only the locally computed pool status and reset.
+func ClaudeSynthesizedCooldownHeaders(err error, retryAfter string) http.Header {
+	headers, _ := claudeCooldownHeaders(err, retryAfter, false)
+	return headers
+}
+
+func claudeCooldownHeaders(err error, retryAfter string, passthroughHeaders bool) (http.Header, bool) {
 	if err == nil {
 		return nil, false
 	}
@@ -719,7 +729,7 @@ func ClaudeCooldownHeaders(err error, retryAfter string) (http.Header, bool) {
 	if errParse != nil || seconds <= 0 {
 		return nil, suppressUpstream
 	}
-	if hasCooldown && cooldown.claudeCooldown && cooldown.resetSeconds() == seconds {
+	if passthroughHeaders && hasCooldown && cooldown.claudeCooldown && cooldown.resetSeconds() == seconds {
 		// Every candidate is in a Claude unified cooldown, so keep the window
 		// and claim detail built from the credential that recovers first.
 		headers := make(http.Header)
