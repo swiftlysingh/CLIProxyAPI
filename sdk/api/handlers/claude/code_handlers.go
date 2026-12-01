@@ -655,14 +655,31 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 			c.Writer.Header().Add("Retry-After", value)
 		}
 	}
-	if msg != nil && msg.Addon != nil && handlers.PassthroughHeadersEnabled(h.CurrentConfig()) {
+	passthroughHeaders := handlers.PassthroughHeadersEnabled(h.CurrentConfig())
+	var suppressClaudeUnified bool
+	if msg != nil && msg.Error != nil && status == http.StatusTooManyRequests && passthroughHeaders {
+		var claudeCooldownHeaders http.Header
+		claudeCooldownHeaders, suppressClaudeUnified = coreauth.ClaudeCooldownHeaders(msg.Error, retryAfter)
+		for key, values := range claudeCooldownHeaders {
+			c.Writer.Header().Del(key)
+			for _, value := range values {
+				c.Writer.Header().Add(key, value)
+			}
+		}
+	}
+	if msg != nil && msg.Addon != nil && passthroughHeaders {
 		for key, values := range msg.Addon {
 			if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
 				continue
 			}
 			// A locally trusted cooldown deadline outranks the raw upstream
-			// Retry-After; keep the value written above.
-			if coreauth.HasTrustedRetryDeadline(msg.Error) && http.CanonicalHeaderKey(key) == "Retry-After" {
+			// Retry-After; keep the value written above. Pool cooldown state
+			// likewise outranks the unified headers of the last attempted credential.
+			canonicalKey := http.CanonicalHeaderKey(key)
+			if coreauth.HasTrustedRetryDeadline(msg.Error) && canonicalKey == "Retry-After" {
+				continue
+			}
+			if suppressClaudeUnified && strings.HasPrefix(canonicalKey, "Anthropic-Ratelimit-Unified-") {
 				continue
 			}
 			c.Writer.Header().Del(key)

@@ -1230,7 +1230,7 @@ func restoreModelCooldownErrorModel(err error, requestedModel string) error {
 	if !errors.As(err, &cooldownErr) || cooldownErr == nil || cooldownErr.model != "" {
 		return err
 	}
-	return newModelCooldownErrorForCandidates(
+	restored := newModelCooldownErrorForCandidates(
 		requestedModel,
 		cooldownErr.provider,
 		cooldownErr.resetIn,
@@ -1238,6 +1238,8 @@ func restoreModelCooldownErrorModel(err error, requestedModel string) error {
 		cooldownErr.claudeCooldown,
 		cooldownErr.claudeSignals,
 	)
+	restored.poolExhausted = cooldownErr.poolExhausted
+	return restored
 }
 
 func latestUnauthorizedCandidateError(auths []*Auth) error {
@@ -3636,11 +3638,14 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 		}
 		checkModel := m.selectionModelForAuth(candidate, model)
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, opts.Headers)
+		if !blocked && strings.EqualFold(strings.TrimSpace(candidate.Provider), "antigravity") {
+			// Antigravity can cool the thinking variant tried after selection.
+			if observedModel := antigravityAttemptedModelForAuth(ctx, candidate.ID); observedModel != "" && !sameCanonicalModelKey(observedModel, checkModel) {
+				blocked, reason, next = isAuthBlockedForModelForRequest(ctx, candidate, observedModel, now, opts.Headers)
+			}
+		}
 		if !blocked {
 			snap.hasUnblocked = true
-			if !hasExcluded {
-				return snap
-			}
 			if isOther {
 				snap.hasOtherUnblocked = true
 				return snap
@@ -3711,18 +3716,30 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
 	}
 	switch statusCodeFromError(lastErr) {
 	case http.StatusTooManyRequests:
-		var marker interface{ IsModelCooldown() bool }
-		if errors.As(lastErr, &marker) && marker != nil && marker.IsModelCooldown() {
-			return lastErr
-		}
 		var existing *poolCooldownTerminalError
 		if errors.As(lastErr, &existing) && existing != nil {
 			return lastErr
 		}
-		deadline, hasUnblocked, ok := m.earliestPoolCooldownForModelAt(ctx, providers, model, opts, now)
-		if hasUnblocked {
+		var cooldownErr *modelCooldownError
+		if errors.As(lastErr, &cooldownErr) && cooldownErr != nil {
+			if cooldownErr.poolExhausted {
+				return lastErr
+			}
+		} else {
+			var marker interface{ IsModelCooldown() bool }
+			if errors.As(lastErr, &marker) && marker != nil && marker.IsModelCooldown() {
+				return lastErr
+			}
+		}
+		snap := m.inspectPoolAvailabilityForModelAt(ctx, providers, model, opts, now, nil, false)
+		if snap.hasUnblocked {
+			if snap.hasQuotaCooldown {
+				return suppressClaudeUnifiedHeaders(lastErr)
+			}
 			return lastErr
 		}
+		deadline := snap.earliest
+		ok := snap.totalCandidates > 0 && snap.hasQuotaCooldown && !deadline.IsZero()
 		if !ok && !selectionCooldownDeadline.IsZero() && selectionCooldownDeadline.After(now) {
 			deadline = selectionCooldownDeadline
 			ok = true
