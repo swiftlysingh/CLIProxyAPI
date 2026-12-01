@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -649,6 +650,95 @@ func HasTrustedRetryDeadline(err error) bool {
 	}
 	var trusted *trustedRetryAfterError
 	return errors.As(err, &trusted) && trusted != nil && !trusted.deadline.IsZero()
+}
+
+// partialPoolRateLimitError marks a terminal 429 where at least one candidate
+// entered cooldown while another eligible candidate remained unblocked. It
+// preserves the wrapped error's status, body, Retry-After, and non-rate-limit
+// headers while suppressing stale single-account Anthropic unified headers.
+type partialPoolRateLimitError struct {
+	cause error
+}
+
+func suppressClaudeUnifiedHeaders(err error) error {
+	var existing *partialPoolRateLimitError
+	if errors.As(err, &existing) {
+		return err
+	}
+	var carrier interface{ Headers() http.Header }
+	if errors.As(err, &carrier) {
+		for key := range carrier.Headers() {
+			if strings.HasPrefix(http.CanonicalHeaderKey(key), "Anthropic-Ratelimit-Unified-") {
+				return &partialPoolRateLimitError{cause: err}
+			}
+		}
+	}
+	return err
+}
+
+func (e *partialPoolRateLimitError) Error() string {
+	if e == nil || e.cause == nil {
+		return ""
+	}
+	return e.cause.Error()
+}
+
+func (e *partialPoolRateLimitError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
+// ClaudeCooldownHeaders returns Anthropic unified rate-limit headers when every
+// eligible credential for the requested model is blocked and the pool's
+// recovery time is tracked locally, along with whether raw upstream unified
+// headers from the last attempted credential must be suppressed. Callers pass
+// the Retry-After value already computed from SafeResponseHeaders so both
+// headers use the same snapshot and never skew across a second boundary.
+func ClaudeCooldownHeaders(err error, retryAfter string) (http.Header, bool) {
+	if err == nil {
+		return nil, false
+	}
+	// A modelCooldownError can also describe one credential, for example an
+	// Antigravity variant cooldown, so only trust one that selection built after
+	// finding every candidate cooling down.
+	var cooldown *modelCooldownError
+	hasCooldown := errors.As(err, &cooldown) && cooldown != nil && cooldown.poolExhausted
+	var poolCooldown *poolCooldownTerminalError
+	hasPoolCooldown := errors.As(err, &poolCooldown) && poolCooldown != nil
+	var partialPool *partialPoolRateLimitError
+	hasPartialPool := errors.As(err, &partialPool) && partialPool != nil
+	var homeExhausted *homeRetryRoundExhaustedError
+	hasHomeExhausted := errors.As(err, &homeExhausted) && homeExhausted != nil
+	suppressUpstream := hasCooldown || hasPoolCooldown || hasPartialPool || hasHomeExhausted
+	if !hasCooldown && !hasPoolCooldown {
+		return nil, suppressUpstream
+	}
+	seconds, errParse := strconv.ParseInt(strings.TrimSpace(retryAfter), 10, 64)
+	if errParse != nil || seconds <= 0 {
+		return nil, suppressUpstream
+	}
+	if hasCooldown && cooldown.claudeCooldown && cooldown.resetSeconds() == seconds {
+		// Every candidate is in a Claude unified cooldown, so keep the window
+		// and claim detail built from the credential that recovers first.
+		headers := make(http.Header)
+		for key, values := range cooldown.Headers() {
+			canonicalKey := http.CanonicalHeaderKey(key)
+			if strings.HasPrefix(canonicalKey, "Anthropic-Ratelimit-Unified-") {
+				headers[canonicalKey] = append([]string(nil), values...)
+			}
+		}
+		if len(headers) > 0 {
+			return headers, true
+		}
+	}
+	// A pool-wide deadline can come from another account or provider, so it
+	// does not describe one Claude quota window. Report only status and reset.
+	return http.Header{
+		"Anthropic-Ratelimit-Unified-Status": {"rejected"},
+		"Anthropic-Ratelimit-Unified-Reset":  {strconv.FormatInt(time.Now().Unix()+seconds, 10)},
+	}, true
 }
 
 // trustedRetryAfterFromError reads the locally trusted deadline annotation

@@ -486,7 +486,8 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 			return resp, nil
 		}
 		if isTerminalRequestStopError(errExec) {
-			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
+			errOut := unwrapExecutionBoundaryError(errExec)
+			return cliproxyexecutor.Response{}, m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, errOut, selectionCooldownDeadline)
 		}
 		if isCredentialTerminatedError(errExec) {
 			if preferredUpstreamErr == nil {
@@ -647,7 +648,8 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 			return resp, nil
 		}
 		if isTerminalRequestStopError(errExec) {
-			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
+			errOut := unwrapExecutionBoundaryError(errExec)
+			return cliproxyexecutor.Response{}, m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, errOut, selectionCooldownDeadline)
 		}
 		if isCredentialTerminatedError(errExec) {
 			if preferredUpstreamErr == nil {
@@ -776,7 +778,11 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 			// Keep stopped/terminated bootstrap failures as direct errors carrying
 			// upstream headers via streamHeaderError rather than streamErrorResult so
 			// outer bootstrap retries cannot replay an explicitly stopped request.
-			return nil, unwrapStoppedStreamError(errStream)
+			errOut := unwrapStoppedStreamError(errStream)
+			if !m.HomeEnabled() {
+				errOut = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, errOut, selectionCooldownDeadline)
+			}
+			return nil, errOut
 		}
 		if !m.HomeEnabled() {
 			observeSelectionCooldownDeadline(&selectionCooldownDeadline, errStream, time.Now())

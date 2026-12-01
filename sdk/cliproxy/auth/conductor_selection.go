@@ -1094,7 +1094,7 @@ func restoreModelCooldownErrorModel(err error, requestedModel string) error {
 	if !errors.As(err, &cooldownErr) || cooldownErr == nil || cooldownErr.model != "" {
 		return err
 	}
-	return newModelCooldownErrorForCandidates(
+	restored := newModelCooldownErrorForCandidates(
 		requestedModel,
 		cooldownErr.provider,
 		cooldownErr.resetIn,
@@ -1102,6 +1102,8 @@ func restoreModelCooldownErrorModel(err error, requestedModel string) error {
 		cooldownErr.claudeCooldown,
 		cooldownErr.claudeSignals,
 	)
+	restored.poolExhausted = cooldownErr.poolExhausted
+	return restored
 }
 
 func latestUnauthorizedCandidateError(auths []*Auth) error {
@@ -3374,8 +3376,13 @@ func selectorExcludesZeroWeight(selector Selector) bool {
 //   - hasUnblocked: true when at least one eligible candidate is still available
 //   - ok: true when no candidate is available and at least one is in a timed cooldown
 func (m *Manager) earliestPoolCooldownForModelAt(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, now time.Time) (earliest time.Time, hasUnblocked bool, ok bool) {
+	earliest, hasUnblocked, _, ok = m.poolCooldownStateForModelAt(ctx, providers, model, opts, now)
+	return earliest, hasUnblocked, ok
+}
+
+func (m *Manager) poolCooldownStateForModelAt(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, now time.Time) (earliest time.Time, hasUnblocked bool, hasCooling bool, ok bool) {
 	if m == nil {
-		return time.Time{}, false, false
+		return time.Time{}, false, false, false
 	}
 	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
 	m.mu.RLock()
@@ -3427,8 +3434,17 @@ func (m *Manager) earliestPoolCooldownForModelAt(ctx context.Context, providers 
 		totalCandidates++
 		checkModel := m.selectionModelForAuth(candidate, model)
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, opts.Headers)
+		if !blocked && strings.EqualFold(strings.TrimSpace(candidate.Provider), "antigravity") {
+			// An Antigravity thinking group may switch to a different variant
+			// after selection (for example claude-opus-5-5-high -> -medium)
+			// and cool only that variant. Use the variant this request tried.
+			if observedModel := antigravityAttemptedModelForAuth(ctx, candidate.ID); observedModel != "" && !sameCanonicalModelKey(observedModel, checkModel) {
+				blocked, reason, next = isAuthBlockedForModelForRequest(ctx, candidate, observedModel, now, opts.Headers)
+			}
+		}
 		if !blocked {
-			return time.Time{}, true, false
+			hasUnblocked = true
+			continue
 		}
 		if reason == blockReasonCooldown {
 			cooling++
@@ -3442,10 +3458,13 @@ func (m *Manager) earliestPoolCooldownForModelAt(ctx context.Context, providers 
 			}
 		}
 	}
-	if totalCandidates > 0 && cooling > 0 && !earliest.IsZero() {
-		return earliest, false, true
+	if hasUnblocked {
+		return time.Time{}, true, cooling > 0, false
 	}
-	return time.Time{}, false, false
+	if totalCandidates > 0 && cooling > 0 && !earliest.IsZero() {
+		return earliest, false, true, true
+	}
+	return time.Time{}, false, cooling > 0, false
 }
 
 func observeSelectionCooldownDeadline(dst *time.Time, err error, now time.Time) {
@@ -3473,16 +3492,26 @@ func (m *Manager) annotatePoolCooldownTerminalErrorAt(ctx context.Context, provi
 	if statusCodeFromError(lastErr) != http.StatusTooManyRequests {
 		return lastErr
 	}
-	var marker interface{ IsModelCooldown() bool }
-	if errors.As(lastErr, &marker) && marker != nil && marker.IsModelCooldown() {
-		return lastErr
-	}
 	var existing *poolCooldownTerminalError
 	if errors.As(lastErr, &existing) && existing != nil {
 		return lastErr
 	}
-	deadline, hasUnblocked, ok := m.earliestPoolCooldownForModelAt(ctx, providers, model, opts, now)
+	var cooldownErr *modelCooldownError
+	if errors.As(lastErr, &cooldownErr) && cooldownErr != nil {
+		if cooldownErr.poolExhausted {
+			return lastErr
+		}
+	} else {
+		var marker interface{ IsModelCooldown() bool }
+		if errors.As(lastErr, &marker) && marker != nil && marker.IsModelCooldown() {
+			return lastErr
+		}
+	}
+	deadline, hasUnblocked, hasCooling, ok := m.poolCooldownStateForModelAt(ctx, providers, model, opts, now)
 	if hasUnblocked {
+		if hasCooling {
+			return suppressClaudeUnifiedHeaders(lastErr)
+		}
 		return lastErr
 	}
 	if !ok && !selectionCooldownDeadline.IsZero() && selectionCooldownDeadline.After(now) {

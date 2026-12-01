@@ -111,6 +111,9 @@ type modelCooldownError struct {
 	cause          error
 	claudeCooldown bool
 	claudeSignals  map[string]string
+	// poolExhausted is true when selection found every eligible candidate in
+	// cooldown, as opposed to a cooldown reported for a single credential.
+	poolExhausted bool
 }
 
 // NewModelCooldownError creates an error representing model-level cooldown.
@@ -123,9 +126,12 @@ func newModelCooldownError(model, provider string, resetIn time.Duration) *model
 }
 
 func newModelCooldownErrorWithCause(model, provider string, resetIn time.Duration, cause error) *modelCooldownError {
-	return newModelCooldownErrorForCandidates(model, provider, resetIn, cause, isClaudeCooldownProvider(provider), nil)
+	err := newModelCooldownErrorForCandidates(model, provider, resetIn, cause, isClaudeCooldownProvider(provider), nil)
+	err.poolExhausted = false
+	return err
 }
 
+// newModelCooldownErrorForCandidates reports that every eligible candidate is cooling down.
 func newModelCooldownErrorForCandidates(model, provider string, resetIn time.Duration, cause error, claudeCooldown bool, claudeSignals map[string]string) *modelCooldownError {
 	if resetIn < 0 {
 		resetIn = 0
@@ -137,6 +143,7 @@ func newModelCooldownErrorForCandidates(model, provider string, resetIn time.Dur
 		cause:          cause,
 		claudeCooldown: claudeCooldown,
 		claudeSignals:  maps.Clone(claudeSignals),
+		poolExhausted:  true,
 	}
 }
 
