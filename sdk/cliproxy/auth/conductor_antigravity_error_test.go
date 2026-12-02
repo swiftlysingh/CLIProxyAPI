@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func TestAntigravityArrayWrappedRPCErrorsParsed(t *testing.T) {
@@ -1811,4 +1813,118 @@ func boolStr(v bool) string {
 		return "true"
 	}
 	return "false"
+}
+
+func TestAntigravityQuotaFailoverRespectsSessionAffinity(t *testing.T) {
+	for _, tc := range []struct {
+		name, rebindOn, mode string
+		keepalive            bool
+	}{
+		{name: "keepalive_execute", rebindOn: SessionAffinityRebindOnQuota, mode: "execute", keepalive: true},
+		{name: "keepalive_stream", rebindOn: SessionAffinityRebindOnQuota, mode: "stream", keepalive: true},
+		{name: "never_execute", rebindOn: SessionAffinityRebindOnNever, mode: "execute"},
+		{name: "never_stream", rebindOn: SessionAffinityRebindOnNever, mode: "stream"},
+		{name: "never_count", rebindOn: SessionAffinityRebindOnNever, mode: "count"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const model = "ag-quota-affinity-route"
+			selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+				Fallback: &FillFirstSelector{}, RebindOn: tc.rebindOn,
+			})
+			t.Cleanup(selector.Stop)
+			manager := NewManager(nil, selector, nil)
+			manager.SetConfig(&internalconfig.Config{QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true}})
+
+			agID, claudeID := "ag-quota-"+tc.name, "claude-quota-"+tc.name
+			quotaErr := &Error{
+				HTTPStatus: http.StatusTooManyRequests,
+				Message:    `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`,
+			}
+			var calls []string
+			fail := false
+			run := func(ctx context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+				if AntigravityCreditsRequested(ctx) {
+					t.Error("unexpected paid credit attempt")
+				}
+				calls = append(calls, auth.ID)
+				if fail && auth.ID == agID {
+					return cliproxyexecutor.Response{}, quotaErr
+				}
+				return cliproxyexecutor.Response{Payload: []byte(`{"ok":true}`)}, nil
+			}
+			agPriority := "0"
+			if tc.mode == "count" {
+				// Token counting doesn't use the generation turn's LCP binding.
+				agPriority = "20"
+			}
+			for _, credential := range []struct{ id, provider, priority string }{
+				{agID, "antigravity", agPriority},
+				{claudeID, "claude", "10"},
+			} {
+				manager.RegisterExecutor(&antigravityPolicyStopTestExecutor{id: credential.provider, execFn: run, countFn: run})
+				reg := registry.GetGlobalRegistry()
+				reg.RegisterClient(credential.id, credential.provider, []*registry.ModelInfo{{ID: model}})
+				t.Cleanup(func() { reg.UnregisterClient(credential.id) })
+				auth, err := manager.Register(t.Context(), &Auth{
+					ID: credential.id, Provider: credential.provider, Status: StatusActive,
+					Attributes: map[string]string{"priority": credential.priority},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if credential.provider == "antigravity" {
+					SetAntigravityCreditsHintForAuth(auth, AntigravityCreditsHint{
+						Known: true, Available: true, CreditAmount: 100, MinCreditAmount: 1, UpdatedAt: time.Now(),
+					})
+					t.Cleanup(func() { SetAntigravityCreditsHintForAuth(auth, AntigravityCreditsHint{}) })
+				}
+			}
+
+			format := sdktranslator.FormatOpenAI
+			warmup := `{"messages":[{"role":"system","content":"You are a coding assistant."},{"role":"user","content":"Inspect the architecture."},{"role":"assistant","content":"Done inspecting."},{"role":"user","content":"Plan the change."}]}`
+			next := `{"messages":[{"role":"system","content":"You are a coding assistant."},{"role":"user","content":"Inspect the architecture."},{"role":"assistant","content":"Done inspecting."},{"role":"user","content":"Plan the change."},{"role":"assistant","content":"Plan ready."},{"role":"user","content":"Implement the change."}]}`
+			if tc.keepalive {
+				format = sdktranslator.FormatAntigravity
+				warmup = `{"request":{"sessionId":"bound-quota-session","contents":[{"role":"user","parts":[{"text":"first turn"}]}]}}`
+				next = `{"request":{"sessionId":"bound-quota-session","labels":{"prompt_cache_keep_alive":"true"},"contents":[{"role":"user","parts":[{"text":"."}]}]}}`
+			}
+			options := func(payload []byte) cliproxyexecutor.Options {
+				return cliproxyexecutor.Options{
+					OriginalRequest: payload, SourceFormat: format,
+					Metadata: map[string]any{cliproxyexecutor.CallerScopeMetadataKey: tc.name},
+				}
+			}
+			warmupBody := []byte(warmup)
+			// Seed only the Antigravity namespace before sending the mixed request.
+			if _, err := manager.Execute(t.Context(), []string{"antigravity"}, cliproxyexecutor.Request{
+				Model: model, Payload: warmupBody,
+			}, options(warmupBody)); err != nil || !slices.Equal(calls, []string{agID}) {
+				t.Fatalf("warmup error = %v, calls = %v, want only %s", err, calls, agID)
+			}
+			fail = true
+			calls = nil
+			providers := []string{"antigravity", "claude"}
+			req := cliproxyexecutor.Request{Model: model, Payload: []byte(next)}
+			opts := options(req.Payload)
+			var err error
+			switch tc.mode {
+			case "execute":
+				_, err = manager.Execute(t.Context(), providers, req, opts)
+			case "stream":
+				opts.Stream = true
+				var result *cliproxyexecutor.StreamResult
+				result, err = manager.ExecuteStream(t.Context(), providers, req, opts)
+				if result != nil {
+					for range result.Chunks {
+					}
+				}
+			case "count":
+				_, err = manager.ExecuteCount(t.Context(), providers, req, opts)
+			}
+			if statusCodeFromError(err) != http.StatusTooManyRequests ||
+				!strings.Contains(err.Error(), "QUOTA_EXHAUSTED") || !slices.Equal(calls, []string{agID}) {
+				t.Fatalf("error = %v, calls = %v, want quota 429 from %s only", err, calls, agID)
+			}
+		})
+	}
 }

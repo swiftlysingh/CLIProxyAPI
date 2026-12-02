@@ -948,10 +948,6 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		if pinnedThread {
 			lastErr = claudeThreadReplayError(lastErr)
 		}
-		// A handler bootstrap retry starts a new manager request and would lose the refusal.
-		if requestProviderRefused(ctx, "antigravity") {
-			return nil, unwrapStoppedStreamError(lastErr)
-		}
 		var bootstrapErr *streamBootstrapError
 		if errors.As(lastErr, &bootstrapErr) && bootstrapErr != nil {
 			streamErr := lastErr
@@ -1003,7 +999,7 @@ func isAntigravityRetryDelayCeilingExceeded(provider string, retryAfter *time.Du
 }
 
 type requestRefusedAuthsContextKey struct{}
-type requestRefusedProvidersContextKey struct{}
+type antigravityQuotaRefusalContextKey struct{}
 type requestRetryRefusedAuthsContextKey struct{}
 
 func withRequestRefusedAuths(ctx context.Context) context.Context {
@@ -1016,27 +1012,36 @@ func withRequestRefusedAuths(ctx context.Context) context.Context {
 	if _, ok := ctx.Value(requestRetryRefusedAuthsContextKey{}).(map[string]struct{}); !ok {
 		ctx = context.WithValue(ctx, requestRetryRefusedAuthsContextKey{}, make(map[string]struct{}))
 	}
-	if _, ok := ctx.Value(requestRefusedProvidersContextKey{}).(map[string]struct{}); !ok {
-		ctx = context.WithValue(ctx, requestRefusedProvidersContextKey{}, make(map[string]struct{}))
-	}
-	return ctx
+	return WithRequestAntigravityQuotaRefusal(ctx)
 }
 
-func requestRefusedProviders(ctx context.Context) map[string]struct{} {
+// WithRequestAntigravityQuotaRefusal shares Antigravity quota refusals across
+// successive manager calls for the same request, including stream startup retries.
+func WithRequestAntigravityQuotaRefusal(ctx context.Context) context.Context {
+	if antigravityQuotaRefusal(ctx) != nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, antigravityQuotaRefusalContextKey{}, new(atomic.Bool))
+}
+
+func antigravityQuotaRefusal(ctx context.Context) *atomic.Bool {
 	if ctx == nil {
 		return nil
 	}
-	refused, _ := ctx.Value(requestRefusedProvidersContextKey{}).(map[string]struct{})
-	return refused
+	refusal, _ := ctx.Value(antigravityQuotaRefusalContextKey{}).(*atomic.Bool)
+	return refusal
 }
 
 func requestProviderRefused(ctx context.Context, provider string) bool {
-	_, refused := requestRefusedProviders(ctx)[canonicalSchedulingProvider(provider)]
-	return refused
+	refusal := antigravityQuotaRefusal(ctx)
+	return refusal != nil && refusal.Load() && isAntigravityProvider(provider)
 }
 
 func providersForRequest(ctx context.Context, providers []string) []string {
-	if len(requestRefusedProviders(ctx)) == 0 {
+	if !requestProviderRefused(ctx, "antigravity") {
 		return providers
 	}
 	eligible := make([]string, 0, len(providers))
@@ -1048,7 +1053,10 @@ func providersForRequest(ctx context.Context, providers []string) []string {
 	return eligible
 }
 
-func canFailOverAntigravityQuota(providers []string) bool {
+func (m *Manager) canFailOverAntigravityQuota(providers []string) bool {
+	if affinity, ok := m.Selector().(*SessionAffinitySelector); ok && affinity != nil && affinity.rebindOnNever {
+		return false
+	}
 	for _, provider := range providers {
 		if key := canonicalSchedulingProvider(provider); key != "" && key != "antigravity" && key != "mixed" {
 			return true
@@ -1059,15 +1067,15 @@ func canFailOverAntigravityQuota(providers []string) bool {
 
 // Called only for terminal Antigravity errors after recording the attempt.
 func refuseAntigravityQuotaForRequest(ctx context.Context, provider string, err error, allowFailover bool) bool {
-	refused := requestRefusedProviders(ctx)
-	if !allowFailover || refused == nil || !isAntigravityProvider(provider) ||
+	refusal := antigravityQuotaRefusal(ctx)
+	if !allowFailover || refusal == nil || !isAntigravityProvider(provider) ||
 		statusCodeFromError(err) != http.StatusTooManyRequests ||
 		classifyAntigravityPolicyStopForProvider(provider, err) != antigravityPolicyStopNone {
 		return false
 	}
 	quota, _ := classifyAntigravity429Stop(err)
 	if quota {
-		refused["antigravity"] = struct{}{}
+		refusal.Store(true)
 	}
 	return quota
 }
@@ -1830,7 +1838,7 @@ nextCredential:
 					return cliproxyexecutor.Response{}, errExec
 				}
 				if isAntigravityTerminalPolicyStopError(provider, errExec) {
-					if !isRequestScopedStop(action, okAction) && refuseAntigravityQuotaForRequest(ctx, provider, errExec, !homeMode && canFailOverAntigravityQuota(providers)) {
+					if !isRequestScopedStop(action, okAction) && refuseAntigravityQuotaForRequest(ctx, provider, errExec, !homeMode && !isAntigravityKeepalive && m.canFailOverAntigravityQuota(providers)) {
 						lastErr = errExec
 						// Allow one cross-provider attempt even if Antigravity filled the credential limit.
 						if maxRetryCredentials > 0 && len(attempted) == maxRetryCredentials {
@@ -2178,7 +2186,7 @@ nextCredential:
 					return cliproxyexecutor.Response{}, errExec
 				}
 				if isAntigravityTerminalPolicyStopError(provider, errExec) {
-					if !isRequestScopedStop(action, okAction) && refuseAntigravityQuotaForRequest(ctx, provider, errExec, !homeMode && canFailOverAntigravityQuota(providers)) {
+					if !isRequestScopedStop(action, okAction) && refuseAntigravityQuotaForRequest(ctx, provider, errExec, !homeMode && m.canFailOverAntigravityQuota(providers)) {
 						lastErr = errExec
 						// Allow one cross-provider attempt even if Antigravity filled the credential limit.
 						if maxRetryCredentials > 0 && len(attempted) == maxRetryCredentials {
@@ -2666,7 +2674,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				}
 			}
 		}
-		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, !homeMode && canFailOverAntigravityQuota(providers), onHomeStreamAttempt)
+		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, !homeMode && !isAntigravityKeepalive && m.canFailOverAntigravityQuota(providers), onHomeStreamAttempt)
 		if errStream != nil {
 			errStream = markAttemptProvider(errStream, provider)
 			if statusCodeFromError(errStream) == http.StatusPaymentRequired && auth != nil {
