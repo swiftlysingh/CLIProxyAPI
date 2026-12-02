@@ -1,7 +1,7 @@
 # Mixed-pool cooldown reset fork
 
 This branch is based on CLIProxyAPI v8.1.9, commit
-`bdf40d521`. It adds three commits:
+`bdf40d521`. It adds four commits:
 
 1. `fix(claude): report the pool reset for mixed-provider cooldowns` is the
    upstream candidate. With passthrough headers enabled, a 429 for an exhausted
@@ -17,11 +17,15 @@ This branch is based on CLIProxyAPI v8.1.9, commit
    disabled too, and adds this file and the E2E harness.
 3. The fork-only failover commit lets a mixed route try another provider on the
    same request after Antigravity returns a hard quota 429. It records the
-   cooldown, skips every Antigravity account and paid credits for that request,
-   and can rebind a session to Claude with quota-based session affinity. This
-   covers messages, stream startup, and token counting. Policy, auth, and
-   billing stops and Antigravity-only routes keep their terminal behavior. If
-   the pool is exhausted, the final 429 still reports the earliest pool reset.
+   cooldown and can rebind a session to Claude with quota-based session
+   affinity. This covers messages, stream startup, and token counting. Home
+   mode, prompt-cache keepalives, session affinity with rebind set to
+   `never`, and Antigravity-only routes keep the terminal quota stop. Policy,
+   auth, and billing stops remain terminal. If the pool is exhausted, the
+   final 429 still reports the earliest pool reset.
+4. After a quota 429 allows failover, the proxy skips Antigravity accounts and
+   paid credits for the rest of the request, including handler stream startup
+   retries.
 
 Before proposing commit 1 upstream: for header-carrying executors with
 passthrough on, the 429 that exhausts an all-Claude pool sends only status and
@@ -109,7 +113,7 @@ existing Homebrew service. The formula is pinned so `brew upgrade` does not
 replace it. Before each swap, the previous binary, config, and a rollback
 script are saved under `~/.local/share/cliproxyapi-fork/backups/`.
 
-To update, rebase the three commits onto the next upstream release, rerun the checks
+To update, rebase the four commits onto the next upstream release, rerun the checks
 above, then rebuild and swap. If upstream ships equivalent behavior, run the
 oldest rollback script to restore the stock binary, then `brew upgrade
 cliproxyapi`.

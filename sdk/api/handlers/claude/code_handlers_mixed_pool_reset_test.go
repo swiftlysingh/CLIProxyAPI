@@ -564,3 +564,81 @@ func TestClaudeMixedProviderAntigravityQuotaStopReportsPoolReset(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeMixedProviderAntigravityQuotaSurvivesHandlerBootstrapRetry(t *testing.T) {
+	const model = "mixed-pool-ag-bootstrap-retry"
+	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 1)
+
+	var calls []string
+	makeExecutor := func() issue7521ClaudeExecutor {
+		return issue7521ClaudeExecutor{
+			streamFn: func(_ context.Context, auth *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+				calls = append(calls, auth.ID)
+				if auth.ID == "bootstrap-ag" {
+					return nil, &issue7521UpstreamError{
+						status:     http.StatusTooManyRequests,
+						body:       `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`,
+						retryAfter: time.Hour,
+					}
+				}
+				chunks := make(chan coreexecutor.StreamChunk, 2)
+				if auth.ID == "bootstrap-claude" {
+					// The manager has a payload, but the handler buffers the incomplete SSE event.
+					chunks <- coreexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.completed\",")}
+					chunks <- coreexecutor.StreamChunk{Err: &coreauth.Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"}}
+				} else {
+					chunks <- coreexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.completed\"}\n\n")}
+				}
+				close(chunks)
+				return &coreexecutor.StreamResult{Chunks: chunks}, nil
+			},
+		}
+	}
+	manager.RegisterExecutor(&mixedPoolAntigravityExecutor{makeExecutor()})
+	claudeExec := makeExecutor()
+	manager.RegisterExecutor(&claudeExec)
+	for _, credential := range []struct{ id, provider, priority string }{
+		{"bootstrap-ag", "antigravity", "30"},
+		{"bootstrap-ag-sibling", "antigravity", "20"},
+		{"bootstrap-claude", "claude", "10"},
+		{"bootstrap-claude-sibling", "claude", "0"},
+	} {
+		reg := registry.GetGlobalRegistry()
+		reg.RegisterClient(credential.id, credential.provider, []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { reg.UnregisterClient(credential.id) })
+		if _, err := manager.Register(t.Context(), &coreauth.Auth{
+			ID: credential.id, Provider: credential.provider, Status: coreauth.StatusActive,
+			Attributes: map[string]string{"priority": credential.priority},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	handler := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{
+		Streaming: sdkconfig.StreamingConfig{BootstrapRetries: 1},
+	}, manager)
+	probe := func() {
+		t.Helper()
+		data, _, errs := handler.ExecuteStreamWithAuthManager(t.Context(), "openai-response", model, []byte(`{"model":"`+model+`","stream":true}`), "")
+		if data != nil {
+			for range data {
+			}
+		}
+		for msg := range errs {
+			if msg != nil {
+				t.Fatalf("stream error: %v, calls %v", msg.Error, calls)
+			}
+		}
+	}
+
+	probe()
+	want := []string{"bootstrap-ag", "bootstrap-claude", "bootstrap-claude-sibling"}
+	if !slices.Equal(calls, want) {
+		t.Fatalf("calls = %v, want %v", calls, want)
+	}
+	calls = nil
+	probe()
+	if !slices.Equal(calls, []string{"bootstrap-ag-sibling"}) {
+		t.Fatalf("new request calls = %v, want Antigravity sibling", calls)
+	}
+}

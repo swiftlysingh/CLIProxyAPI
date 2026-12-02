@@ -607,6 +607,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		return h.streamWithPluginExecutor(ctx, entryProtocol, responseProtocol, grant.Model, originalRequestedModel, rawJSON, alt, grant.Plugin, execOptions)
 	}
 	ctx = coreauth.WithRequestContinuitySession(enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata))
+	ctx = coreauth.WithRequestAntigravityQuotaRefusal(ctx)
 	notifyExecutionPoolTarget(ctx, ExecutionPoolTarget{
 		Ctx:       stdctx.WithoutCancel(ctx),
 		Providers: append([]string(nil), providers...),
