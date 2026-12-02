@@ -4,12 +4,14 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -352,136 +354,212 @@ func TestClaudeRecoveredPoolSuppressesStaleUpstreamUnifiedHeaders(t *testing.T) 
 	}
 }
 
-// Antigravity 429 QUOTA_EXHAUSTED stops the request at the conductor boundary
-// without failing over to other providers. When sibling credentials are already
-// cooling, the terminal stop path must still compute the pool's earliest
-// recovery so Claude clients get accurate Retry-After and unified reset headers
-// on that exhausting response; when a sibling is healthy, unified headers stay
-// absent.
+// A hard Antigravity quota stop can move to Claude before sending a response.
+// If the pool is exhausted, the late-switched variant still counts toward its reset.
 func TestClaudeMixedProviderAntigravityQuotaStopReportsPoolReset(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	const routeModel = "mixed-pool-ag-quota-stop-opus"
+	const variantName = routeModel + "-high"
+	const quotaBody = `{"error":{"code":429,"message":"Third-party quota reached. Resets in 59m.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","metadata":{"model":"` + variantName + `"}}]}}`
+	const agCooldown = 59 * time.Minute
+	const shortCooldown = 15 * time.Minute
+	const longCooldown = 2 * time.Hour
 
-	const (
-		routeModel  = "mixed-pool-ag-quota-stop-opus"
-		variantName = "mixed-pool-ag-quota-stop-opus-high"
-	)
-	const agQuotaBody = `{"error":{"code":429,"message":"Third-party quota reached. Resets in 59m.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","metadata":{"model":"mixed-pool-ag-quota-stop-opus-high"}}]}}`
-
-	claudeCooldown := 15 * time.Minute
-	agCooldown := 59 * time.Minute
-
-	agErrFn := func(ctx context.Context) error {
-		coreexecutor.SetUpstreamAttemptModel(ctx, variantName)
-		return &issue7521UpstreamError{
-			status:     http.StatusTooManyRequests,
-			body:       agQuotaBody,
-			retryAfter: agCooldown,
-		}
+	agError := func(status int, body string) *issue7521UpstreamError {
+		return &issue7521UpstreamError{status: status, body: body, retryAfter: agCooldown}
 	}
 
-	for _, tc := range []struct {
-		name          string
-		path          string
-		streaming     bool
-		claudeCooling bool
+	for _, mode := range []struct {
+		name, path           string
+		streaming, bootstrap bool
 	}{
-		{name: "messages_non_stream_exhausted", path: "/v1/messages", streaming: false, claudeCooling: true},
-		{name: "messages_stream_exhausted", path: "/v1/messages", streaming: true, claudeCooling: true},
-		{name: "count_tokens_exhausted", path: "/v1/messages/count_tokens", streaming: false, claudeCooling: true},
-		{name: "messages_non_stream_partial", path: "/v1/messages", streaming: false, claudeCooling: false},
+		{name: "messages_non_stream", path: "/v1/messages"},
+		{name: "messages_stream_direct", path: "/v1/messages", streaming: true},
+		{name: "messages_stream_bootstrap", path: "/v1/messages", streaming: true, bootstrap: true},
+		{name: "count_tokens", path: "/v1/messages/count_tokens"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			manager := coreauth.NewManager(nil, nil, nil)
-			agExec := &mixedPoolAntigravityExecutor{
-				issue7521ClaudeExecutor: issue7521ClaudeExecutor{
-					executeFn: func(ctx context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
-						return coreexecutor.Response{}, agErrFn(ctx)
-					},
-					streamFn: func(ctx context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
-						return nil, agErrFn(ctx)
-					},
-					countFn: func(ctx context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
-						return coreexecutor.Response{}, agErrFn(ctx)
-					},
-				},
-			}
-			claudeExec := issue7521ClaudeExecutor{}
-			manager.RegisterExecutor(agExec)
-			manager.RegisterExecutor(&claudeExec)
-
-			reg := registry.GetGlobalRegistry()
-			claudeAuthID := "ag-quota-stop-claude-" + tc.name
-			agAuthID := "ag-quota-stop-ag-" + tc.name
-			for _, spec := range []struct {
-				id       string
-				provider string
-				priority string
+		t.Run(mode.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name                      string
+				sibling, single, affinity bool
+				claudeCooling, claude429  time.Duration
+				denial                    *issue7521UpstreamError
+				wantStatus                int
+				wantReset                 time.Duration
+				wantClaudeCalls           int
 			}{
-				{id: agAuthID, provider: "antigravity", priority: "10"},
-				{id: claudeAuthID, provider: "claude", priority: "0"},
+				{name: "healthy", wantStatus: 200, wantClaudeCalls: 1},
+				{name: "healthy_sibling", sibling: true, wantStatus: 200, wantClaudeCalls: 1},
+				{name: "antigravity_only", sibling: true, single: true, wantStatus: 429},
+				{name: "cooling_claude_with_ready_sibling", sibling: true, claudeCooling: shortCooldown, wantStatus: 429},
+				{name: "claude_cooling_shorter", claudeCooling: shortCooldown, wantStatus: 429, wantReset: shortCooldown},
+				{name: "claude_cooling_longer", claudeCooling: longCooldown, wantStatus: 429, wantReset: agCooldown},
+				{name: "claude_also_429", claude429: shortCooldown, wantClaudeCalls: 1, wantStatus: 429, wantReset: shortCooldown},
+				{name: "forbidden", denial: agError(403, `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Forbidden"}}`), wantStatus: 403},
+				{name: "billing", denial: agError(402, `{"error":{"code":402,"message":"Payment required"}}`), wantStatus: 402},
+				{name: "unauthorized", denial: agError(401, `{"error":"invalid_grant","error_description":"Token has been revoked"}`), wantStatus: 401},
+				{name: "bad_request_policy", denial: agError(400, `{"error":{"code":400,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"AI_POLICY_REQUIRED"}]}}`), wantStatus: 400},
+				{name: "strict_denial_with_quota", denial: agError(429, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`), wantStatus: 429},
+				{name: "affinity", sibling: true, affinity: true, wantStatus: 200, wantClaudeCalls: 1},
 			} {
-				auth := &coreauth.Auth{
-					ID:         spec.id,
-					Provider:   spec.provider,
-					Status:     coreauth.StatusActive,
-					Attributes: map[string]string{"api_key": "key-" + spec.provider, "priority": spec.priority},
+				if tc.affinity && mode.path == "/v1/messages/count_tokens" {
+					continue
 				}
-				if _, errReg := manager.Register(context.Background(), auth); errReg != nil {
-					t.Fatalf("register auth: %v", errReg)
-				}
-				reg.RegisterClient(spec.id, spec.provider, []*registry.ModelInfo{{ID: routeModel}})
-				t.Cleanup(func() {
-					reg.UnregisterClient(spec.id)
+				t.Run(tc.name, func(t *testing.T) {
+					var selector coreauth.Selector = &coreauth.FillFirstSelector{}
+					if tc.affinity {
+						affinity := coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{
+							Fallback: selector,
+							RebindOn: coreauth.SessionAffinityRebindOnQuota,
+						})
+						t.Cleanup(affinity.Stop)
+						selector = affinity
+					}
+					manager := coreauth.NewManager(nil, selector, nil)
+					manager.SetConfig(&sdkconfig.Config{QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true}})
+					manager.SetRetryConfig(1, 0, 1)
+
+					prefix := mode.name + "-" + tc.name
+					agID, siblingID, claudeID := prefix+"-ag", prefix+"-ag-sibling", prefix+"-claude"
+					reg := registry.GetGlobalRegistry()
+					register := func(id, provider, priority string) {
+						t.Helper()
+						reg.RegisterClient(id, provider, []*registry.ModelInfo{{ID: routeModel}})
+						t.Cleanup(func() { reg.UnregisterClient(id) })
+						auth, err := manager.Register(t.Context(), &coreauth.Auth{
+							ID: id, Provider: provider, Status: coreauth.StatusActive,
+							Attributes: map[string]string{"priority": priority},
+						})
+						if err != nil {
+							t.Fatal(err)
+						}
+						if provider == "antigravity" {
+							coreauth.SetAntigravityCreditsHintForAuth(auth, coreauth.AntigravityCreditsHint{
+								Known: true, Available: true, CreditAmount: 100, MinCreditAmount: 1, UpdatedAt: time.Now(),
+							})
+							t.Cleanup(func() { coreauth.SetAntigravityCreditsHintForAuth(auth, coreauth.AntigravityCreditsHint{}) })
+						}
+					}
+
+					var calls []string
+					creditsCalls := 0
+					warmingUp := tc.affinity
+					makeExecutor := func(provider string) issue7521ClaudeExecutor {
+						run := func(ctx context.Context, auth *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
+							if coreauth.AntigravityCreditsRequested(ctx) {
+								creditsCalls++
+							}
+							calls = append(calls, auth.ID)
+							switch {
+							case auth.ID == agID && !warmingUp:
+								if tc.denial != nil {
+									return coreexecutor.Response{}, tc.denial
+								}
+								coreexecutor.SetUpstreamAttemptModel(ctx, variantName)
+								return coreexecutor.Response{}, agError(429, quotaBody)
+							case auth.ID == claudeID && tc.claude429 > 0:
+								return coreexecutor.Response{}, &issue7521UpstreamError{status: 429, body: "Claude rate limited", retryAfter: tc.claude429}
+							}
+							return coreexecutor.Response{Payload: []byte(`{"id":"` + provider + `","input_tokens":1}`)}, nil
+						}
+						return issue7521ClaudeExecutor{
+							executeFn: run,
+							countFn:   run,
+							streamFn: func(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+								resp, err := run(ctx, auth, req, opts)
+								if err != nil && !mode.bootstrap {
+									return nil, err
+								}
+								chunks := make(chan coreexecutor.StreamChunk, 1)
+								if err != nil {
+									chunks <- coreexecutor.StreamChunk{Err: err}
+								} else {
+									chunks <- coreexecutor.StreamChunk{Payload: []byte("data: " + string(resp.Payload) + "\n\n")}
+								}
+								close(chunks)
+								return &coreexecutor.StreamResult{Chunks: chunks}, nil
+							},
+						}
+					}
+					manager.RegisterExecutor(&mixedPoolAntigravityExecutor{makeExecutor("antigravity")})
+					claudeExec := makeExecutor("claude")
+					manager.RegisterExecutor(&claudeExec)
+					register(agID, "antigravity", "20")
+					if tc.sibling {
+						register(siblingID, "antigravity", "10")
+					}
+					if !tc.single {
+						register(claudeID, "claude", "0")
+					}
+					if tc.claudeCooling > 0 {
+						manager.MarkResult(t.Context(), coreauth.Result{
+							AuthID: claudeID, Provider: "claude", Model: routeModel, RetryAfter: &tc.claudeCooling,
+							Error: &coreauth.Error{HTTPStatus: 429, Message: "rate limited"},
+						})
+					}
+
+					handler := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{
+						Streaming: sdkconfig.StreamingConfig{BootstrapRetries: 2},
+					}, manager))
+					router := gin.New()
+					router.POST("/v1/messages", handler.ClaudeMessages)
+					router.POST("/v1/messages/count_tokens", handler.ClaudeCountTokens)
+					probe := func() *httptest.ResponseRecorder {
+						body := `{"model":"` + routeModel + `","messages":[{"role":"user","content":"hi"}],"stream":` + strconv.FormatBool(mode.streaming) + `}`
+						req := httptest.NewRequest(http.MethodPost, mode.path, strings.NewReader(body))
+						req.Header.Set("Content-Type", "application/json")
+						if tc.affinity {
+							req.Header.Set("X-Session-Affinity", prefix)
+						}
+						rec := httptest.NewRecorder()
+						router.ServeHTTP(rec, req)
+						return rec
+					}
+
+					if tc.affinity {
+						if rec := probe(); rec.Code != 200 || !slices.Equal(calls, []string{agID}) {
+							t.Fatalf("warmup HTTP %d, calls %v, want Antigravity success", rec.Code, calls)
+						}
+						warmingUp = false
+						calls = nil
+					}
+					before := time.Now().Unix()
+					rec := probe()
+					after := time.Now().Unix()
+					if rec.Code != tc.wantStatus {
+						t.Fatalf("HTTP %d, want %d, calls %v, body %s", rec.Code, tc.wantStatus, calls, rec.Body)
+					}
+					wantCalls := []string{agID}
+					if tc.wantClaudeCalls > 0 {
+						wantCalls = append(wantCalls, claudeID)
+					}
+					if !slices.Equal(calls, wantCalls) || creditsCalls != 0 {
+						t.Fatalf("calls %v, want %v, paid calls %d, want 0", calls, wantCalls, creditsCalls)
+					}
+					if tc.wantStatus == 200 && !strings.Contains(rec.Body.String(), `"id":"claude"`) {
+						t.Fatalf("Claude response missing from %s", rec.Body)
+					}
+					if tc.wantReset > 0 {
+						seconds, err := strconv.ParseInt(rec.Header().Get("Retry-After"), 10, 64)
+						want := int64(tc.wantReset.Seconds())
+						if err != nil || seconds < want-5 || seconds > want+5 {
+							t.Fatalf("Retry-After = %q, want about %d", rec.Header().Get("Retry-After"), want)
+						}
+						if got := rec.Header().Get("Anthropic-Ratelimit-Unified-Status"); got != "rejected" {
+							t.Fatalf("unified status = %q, want rejected", got)
+						}
+						reset, err := strconv.ParseInt(rec.Header().Get("Anthropic-Ratelimit-Unified-Reset"), 10, 64)
+						if err != nil || reset < before+seconds || reset > after+seconds {
+							t.Fatalf("unified reset = %q, want unix epoch in [%d, %d]", rec.Header().Get("Anthropic-Ratelimit-Unified-Reset"), before+seconds, after+seconds)
+						}
+					}
+					if tc.affinity {
+						calls = nil
+						if rec := probe(); rec.Code != 200 || !slices.Equal(calls, []string{claudeID}) {
+							t.Fatalf("next request HTTP %d, calls %v, want only Claude", rec.Code, calls)
+						}
+					}
 				})
-			}
-
-			if tc.claudeCooling {
-				retryAfter := claudeCooldown
-				manager.MarkResult(context.Background(), coreauth.Result{
-					AuthID:     claudeAuthID,
-					Provider:   "claude",
-					Model:      routeModel,
-					Success:    false,
-					RetryAfter: &retryAfter,
-					Error:      &coreauth.Error{HTTPStatus: http.StatusTooManyRequests, Message: "rate limited"},
-				})
-			}
-
-			handler := NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{PassthroughHeaders: true}, manager))
-			router := gin.New()
-			router.POST("/v1/messages", handler.ClaudeMessages)
-			router.POST("/v1/messages/count_tokens", handler.ClaudeCountTokens)
-
-			body := `{"model":"` + routeModel + `","messages":[{"role":"user","content":"hi"}],"stream":` + strconv.FormatBool(tc.streaming) + `}`
-			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(body))
-			req.Header.Set("Content-Type", "application/json")
-			rec := httptest.NewRecorder()
-			before := time.Now().Unix()
-			router.ServeHTTP(rec, req)
-			after := time.Now().Unix()
-
-			if rec.Code != http.StatusTooManyRequests {
-				t.Fatalf("status = %d, want 429; body=%s", rec.Code, rec.Body.String())
-			}
-			if !tc.claudeCooling {
-				if got := rec.Header().Get("Anthropic-Ratelimit-Unified-Status"); got != "" {
-					t.Fatalf("Anthropic-Ratelimit-Unified-Status = %q, want empty while Claude is healthy", got)
-				}
-				if got := rec.Header().Get("Anthropic-Ratelimit-Unified-Reset"); got != "" {
-					t.Fatalf("Anthropic-Ratelimit-Unified-Reset = %q, want empty while Claude is healthy", got)
-				}
-				return
-			}
-			seconds, errParse := strconv.ParseInt(rec.Header().Get("Retry-After"), 10, 64)
-			if errParse != nil || seconds <= 0 || seconds > int64((claudeCooldown+10*time.Second).Seconds()) {
-				t.Fatalf("Retry-After = %q, want earliest pool recovery near %d (not Antigravity's %d)", rec.Header().Get("Retry-After"), int64(claudeCooldown.Seconds()), int64(agCooldown.Seconds()))
-			}
-			if got := rec.Header().Get("Anthropic-Ratelimit-Unified-Status"); got != "rejected" {
-				t.Fatalf("Anthropic-Ratelimit-Unified-Status = %q, want rejected", got)
-			}
-			resetAt, errReset := strconv.ParseInt(rec.Header().Get("Anthropic-Ratelimit-Unified-Reset"), 10, 64)
-			if errReset != nil || resetAt < before+seconds || resetAt > after+seconds {
-				t.Fatalf("Anthropic-Ratelimit-Unified-Reset = %q, want unix epoch in [%d, %d]", rec.Header().Get("Anthropic-Ratelimit-Unified-Reset"), before+seconds, after+seconds)
 			}
 		})
 	}

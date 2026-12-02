@@ -680,10 +680,10 @@ func isCompletedExecutionPayload(payload []byte) bool {
 }
 
 func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor ProviderExecutor, auth *Auth, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, routeModel, executionModel string, execModels []string, pooled bool, aliasResult OAuthModelAliasResult, routing *apiKeyModelRoutingSnapshot, allowRetry bool, ephemeralResult bool) (*cliproxyexecutor.StreamResult, error) {
-	return m.executeStreamWithModelPoolAndAttemptHook(ctx, executor, auth, provider, req, opts, routeModel, executionModel, execModels, pooled, aliasResult, routing, allowRetry, ephemeralResult, nil)
+	return m.executeStreamWithModelPoolAndAttemptHook(ctx, executor, auth, provider, req, opts, routeModel, executionModel, execModels, pooled, aliasResult, routing, allowRetry, ephemeralResult, false, nil)
 }
 
-func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, executor ProviderExecutor, auth *Auth, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, routeModel, executionModel string, execModels []string, pooled bool, aliasResult OAuthModelAliasResult, routing *apiKeyModelRoutingSnapshot, allowRetry bool, ephemeralResult bool, onUpstreamAttempt func(*Auth)) (*cliproxyexecutor.StreamResult, error) {
+func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, executor ProviderExecutor, auth *Auth, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, routeModel, executionModel string, execModels []string, pooled bool, aliasResult OAuthModelAliasResult, routing *apiKeyModelRoutingSnapshot, allowRetry bool, ephemeralResult, allowAntigravityQuotaFailover bool, onUpstreamAttempt func(*Auth)) (*cliproxyexecutor.StreamResult, error) {
 	if executor == nil {
 		return nil, &Error{Code: "executor_not_found", Message: "executor not registered"}
 	}
@@ -867,6 +867,9 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				return nil, errStream
 			}
 			if isAntigravityTerminalPolicyStopError(provider, errStream) {
+				if !isRequestScopedStop(action, okAction) && refuseAntigravityQuotaForRequest(ctx, provider, errStream, allowAntigravityQuotaFailover) {
+					return nil, errStream
+				}
 				return nil, wrapRequestStopError(errStream)
 			}
 			if okAction {
@@ -990,6 +993,9 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				if isAntigravityTerminalPolicyStopError(provider, bootstrapErr) {
 					headerErr := newStreamHeaderError(bootstrapErr, streamResult.Headers)
 					syncPreferredUpstreamError(&upstreamErr, headerErr)
+					if !isRequestScopedStop(action, okAction) && refuseAntigravityQuotaForRequest(ctx, provider, bootstrapErr, allowAntigravityQuotaFailover) {
+						return nil, headerErr
+					}
 					return nil, wrapRequestStopError(headerErr)
 				}
 				if isRequestScopedStop(action, okAction) {
@@ -1023,6 +1029,9 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				syncPreferredUpstreamError(&upstreamErr, bootstrapErr)
 				headerErr := newStreamHeaderError(bootstrapErr, streamResult.Headers)
 				if isAntigravityTerminalPolicyStopError(provider, bootstrapErr) && !isRequestStopError(bootstrapErr) {
+					if refuseAntigravityQuotaForRequest(ctx, provider, bootstrapErr, allowAntigravityQuotaFailover) {
+						return nil, headerErr
+					}
 					return nil, wrapRequestStopError(headerErr)
 				}
 				return nil, headerErr

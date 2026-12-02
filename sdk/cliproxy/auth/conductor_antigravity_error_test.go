@@ -889,7 +889,8 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 			t.Fatal("shouldAttemptAntigravityCreditsFallback(antigravity modelCooldownError AI_POLICY_REQUIRED, mixed) = true, want false")
 		}
 
-		// Quota denial must not dispatch to another provider or start a paid attempt.
+		// Fork: Hard quota exhaustion can fail over to a different provider.
+		// Sibling Antigravity credentials and paid credits stay out of the request.
 		for _, stream := range []bool{false, true} {
 			mode := "execute"
 			if stream {
@@ -920,7 +921,7 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 						return nil, quota429
 					},
 				}
-				openAIExec := &policyStopTestExecutor{provider: "openai", err: aiPolicyQuota429}
+				openAIExec := &policyStopTestExecutor{provider: "openai"}
 
 				manager := NewManager(nil, &FillFirstSelector{}, nil)
 				manager.SetConfig(creditsCfg)
@@ -949,8 +950,8 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 				} else {
 					_, errRun = manager.Execute(context.Background(), []string{"antigravity", "openai"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 				}
-				if !errors.Is(errRun, quota429) {
-					t.Errorf("error = %v, want original quota denial %v", errRun, quota429)
+				if errRun != nil {
+					t.Errorf("error = %v, want OpenAI success", errRun)
 				}
 				if calls := agExec.NormalCalls(); len(calls) != 1 || calls[0] != agAuthID {
 					t.Errorf("Antigravity calls = %v, want [%s]", calls, agAuthID)
@@ -958,8 +959,8 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 				if credits := agExec.CreditsCalls(); len(credits) != 0 {
 					t.Errorf("credits calls = %v, want none", credits)
 				}
-				if calls := openAIExec.recordedCalls(); len(calls) != 0 {
-					t.Errorf("OpenAI calls = %v, want none", calls)
+				if calls := openAIExec.recordedCalls(); len(calls) != 1 || calls[0] != openAIAuthID {
+					t.Errorf("OpenAI calls = %v, want [%s]", calls, openAIAuthID)
 				}
 			})
 		}
