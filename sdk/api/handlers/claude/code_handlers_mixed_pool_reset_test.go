@@ -566,6 +566,15 @@ func TestClaudeMixedProviderAntigravityQuotaStopReportsPoolReset(t *testing.T) {
 }
 
 func TestClaudeMixedProviderAntigravityQuotaSurvivesHandlerBootstrapRetry(t *testing.T) {
+	testClaudeMixedProviderAntigravityQuotaHandlerBootstrapRetry(t, false)
+}
+
+func TestClaudeMixedProviderAntigravityInBandQuotaSurvivesHandlerBootstrapRetry(t *testing.T) {
+	testClaudeMixedProviderAntigravityQuotaHandlerBootstrapRetry(t, true)
+}
+
+func testClaudeMixedProviderAntigravityQuotaHandlerBootstrapRetry(t *testing.T, inBand bool) {
+	t.Helper()
 	const model = "mixed-pool-ag-bootstrap-retry"
 	manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
 	manager.SetRetryConfig(0, 0, 1)
@@ -575,19 +584,25 @@ func TestClaudeMixedProviderAntigravityQuotaSurvivesHandlerBootstrapRetry(t *tes
 		return issue7521ClaudeExecutor{
 			streamFn: func(_ context.Context, auth *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
 				calls = append(calls, auth.ID)
-				if auth.ID == "bootstrap-ag" {
-					return nil, &issue7521UpstreamError{
+				chunks := make(chan coreexecutor.StreamChunk, 2)
+				switch {
+				case auth.ID == "bootstrap-ag":
+					errQuota := &issue7521UpstreamError{
 						status:     http.StatusTooManyRequests,
 						body:       `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`,
 						retryAfter: time.Hour,
 					}
-				}
-				chunks := make(chan coreexecutor.StreamChunk, 2)
-				if auth.ID == "bootstrap-claude" {
+					if !inBand {
+						return nil, errQuota
+					}
+					// The incomplete SSE event reaches the manager but yields no handler output.
+					chunks <- coreexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.completed\",")}
+					chunks <- coreexecutor.StreamChunk{Err: errQuota}
+				case auth.ID == "bootstrap-claude" && !inBand:
 					// The manager has a payload, but the handler buffers the incomplete SSE event.
 					chunks <- coreexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.completed\",")}
 					chunks <- coreexecutor.StreamChunk{Err: &coreauth.Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"}}
-				} else {
+				default:
 					chunks <- coreexecutor.StreamChunk{Payload: []byte("data: {\"type\":\"response.completed\"}\n\n")}
 				}
 				close(chunks)
@@ -632,7 +647,10 @@ func TestClaudeMixedProviderAntigravityQuotaSurvivesHandlerBootstrapRetry(t *tes
 	}
 
 	probe()
-	want := []string{"bootstrap-ag", "bootstrap-claude", "bootstrap-claude-sibling"}
+	want := []string{"bootstrap-ag", "bootstrap-claude"}
+	if !inBand {
+		want = append(want, "bootstrap-claude-sibling")
+	}
 	if !slices.Equal(calls, want) {
 		t.Fatalf("calls = %v, want %v", calls, want)
 	}
