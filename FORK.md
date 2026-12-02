@@ -26,8 +26,16 @@ This branch is based on CLIProxyAPI v8.1.9, commit
 4. After a quota 429 allows failover, the proxy skips Antigravity accounts and
    paid credits for the rest of the request, including handler stream startup
    retries.
-5. The same quota failover rules apply when Antigravity sends the 429 after
-   stream startup and the handler retries before sending any output.
+5. When Antigravity sends the quota 429 after stream startup and the handler
+   retries before sending any output, a route that may fail over also skips
+   Antigravity accounts and paid credits on that retry.
+
+Known gaps inherited from v8.1.9: the handler's stream startup retry treats a
+429 or 403 that Antigravity sends after startup as retryable. Where failover is
+not allowed (Antigravity-only routes, keepalives, `never` rebind, strict
+denials), that retry can still pick a sibling Antigravity account, as stock
+v8.1.9 does. If the retry finds no usable account, the client gets the retry's
+503 instead of the original 429 and its reset.
 
 Before proposing commit 1 upstream: for header-carrying executors with
 passthrough on, the 429 that exhausts an all-Claude pool sends only status and
