@@ -2400,9 +2400,33 @@ func isAntigravityTerminalPolicyStopError(provider string, err error) bool {
 		return isTerminalUnauthorizedError(err)
 	case http.StatusBadRequest:
 		return hasRPC && rpcErr.IsScopeInsufficientForHTTPStatus(status)
+	case http.StatusTooManyRequests:
+		quota, strictDenial := classifyAntigravity429Stop(err)
+		return quota || strictDenial
 	default:
 		return false
 	}
+}
+
+func classifyAntigravity429Stop(err error) (quota, strictDenial bool) {
+	body := antigravityGoogleRPCErrorBodyFromError(err)
+	if rpcErr, ok := antigravity.ParseGoogleInBandRPCError([]byte(body)); ok {
+		if rpcErr.HasStrictDenial {
+			return false, true
+		}
+		for _, reason := range rpcErr.ErrorInfoReasons {
+			switch reason {
+			case "QUOTA_EXHAUSTED", "QUOTA_ENDPOINT_EXHAUSTED", "QUOTA_PRODUCT_EXHAUSTED", "QUOTA_RECIPE_EXHAUSTED":
+				return true, false
+			}
+		}
+		body = rpcErr.Message
+	} else if body == "" {
+		body = extractErrorBody(err)
+	}
+	lower := strings.ToLower(body)
+	return hasAntigravityHardQuotaMessageText(body) ||
+		!isTransientRateLimitError(err) && hasExplicitAntigravityQuotaPhrase(lower) && !hasAntigravityRateLimitPhrase(lower), false
 }
 
 // IsAntigravityValidationRequiredError reports whether err is a 403 VALIDATION_REQUIRED challenge.
@@ -3143,6 +3167,9 @@ func (m *Manager) handleAntigravityCreditsPrepareError(creditsCtx context.Contex
 }
 
 func (m *Manager) tryAntigravityCreditsExecute(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, bool, error) {
+	if requestProviderRefused(ctx, "antigravity") {
+		return cliproxyexecutor.Response{}, false, nil
+	}
 	updateInFlightScopeProvider(ctx, "antigravity")
 	if m != nil && m.HomeEnabled() {
 		return cliproxyexecutor.Response{}, false, &Error{Code: "home_fallback_unsupported", Message: "Home does not support Antigravity credits fallback", HTTPStatus: http.StatusServiceUnavailable}
@@ -3338,6 +3365,9 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 }
 
 func (m *Manager) tryAntigravityCreditsExecuteStream(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, bool, error) {
+	if requestProviderRefused(ctx, "antigravity") {
+		return nil, false, nil
+	}
 	updateInFlightScopeProvider(ctx, "antigravity")
 	if m != nil && m.HomeEnabled() {
 		return nil, false, &Error{Code: "home_fallback_unsupported", Message: "Home does not support Antigravity credits fallback", HTTPStatus: http.StatusServiceUnavailable}

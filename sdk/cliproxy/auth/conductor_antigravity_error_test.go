@@ -888,9 +888,8 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 			t.Fatal("shouldAttemptAntigravityCreditsFallback(antigravity modelCooldownError AI_POLICY_REQUIRED, mixed) = true, want false")
 		}
 
-		// End-to-end mixed-provider Execute and ExecuteStream: Antigravity exhausts quota (429),
-		// OpenAI fails with 429 carrying AI_POLICY_REQUIRED ErrorInfo, and conductor falls back
-		// to Antigravity credits and succeeds.
+		// Fork: Hard quota exhaustion can fail over to a different provider.
+		// Sibling Antigravity credentials and paid credits stay out of the request.
 		for _, stream := range []bool{false, true} {
 			mode := "execute"
 			if stream {
@@ -921,7 +920,7 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 						return nil, quota429
 					},
 				}
-				openAIExec := &policyStopTestExecutor{provider: "openai", err: aiPolicyQuota429}
+				openAIExec := &policyStopTestExecutor{provider: "openai"}
 
 				manager := NewManager(nil, &FillFirstSelector{}, nil)
 				manager.SetConfig(creditsCfg)
@@ -947,20 +946,23 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 				if stream {
 					streamRes, errRun := manager.ExecuteStream(context.Background(), []string{"antigravity", "openai"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
 					if errRun != nil {
-						t.Fatalf("ExecuteStream() error = %v, want Antigravity credits fallback success", errRun)
+						t.Fatalf("ExecuteStream() error = %v, want OpenAI failover success", errRun)
 					}
 					for range streamRes.Chunks {
 					}
 				} else {
 					if _, errRun := manager.Execute(context.Background(), []string{"antigravity", "openai"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); errRun != nil {
-						t.Fatalf("Execute() error = %v, want Antigravity credits fallback success", errRun)
+						t.Fatalf("Execute() error = %v, want OpenAI failover success", errRun)
 					}
 				}
-				if credits := agExec.CreditsCalls(); len(credits) != 1 || credits[0] != agAuthID {
-					t.Fatalf("creditsCalls = %v, want [%s]", credits, agAuthID)
+				if calls := agExec.NormalCalls(); len(calls) != 1 || calls[0] != agAuthID {
+					t.Errorf("Antigravity calls = %v, want [%s]", calls, agAuthID)
 				}
-				if openAICalls := openAIExec.recordedCalls(); len(openAICalls) != 1 || openAICalls[0] != openAIAuthID {
-					t.Fatalf("openAICalls = %v, want [%s]", openAICalls, openAIAuthID)
+				if credits := agExec.CreditsCalls(); len(credits) != 0 {
+					t.Errorf("credits calls = %v, want none", credits)
+				}
+				if calls := openAIExec.recordedCalls(); len(calls) != 1 || calls[0] != openAIAuthID {
+					t.Errorf("OpenAI calls = %v, want [%s]", calls, openAIAuthID)
 				}
 			})
 		}
