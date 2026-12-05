@@ -1635,10 +1635,9 @@ func (s *SessionAffinitySelector) Trees() *cliproxysession.InMemorySessionTreeSt
 // are absolute authority. Requests without those signals use the Merkle LCP
 // matcher before retaining the legacy derived/hash fallback behavior.
 //
-// An established binding outranks credential priority: a bound credential that is still
-// available is reused even when a higher-priority credential recovers. Credential priority
-// applies to cold bindings, requests without a session, and genuine bound-credential
-// failover, so the fallback selector only ever receives the highest available priority tier.
+// An established binding normally outranks credential priority. The mixed Opus 5.5
+// route can return from Claude to higher-priority Antigravity when it becomes eligible.
+// Cold bindings and reselections only use the highest available priority tier.
 //
 // Note: The cache key includes provider, session ID, and model to handle cases where
 // a session uses multiple models (e.g., gemini-2.5-pro and gemini-3-flash-preview)
@@ -1841,6 +1840,8 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	if isKeepalive {
 		return s.pickAntigravityKeepaliveReadOnly(ctx, provider, model, opts, availabilityCandidates, available, err, primaryID, fallbackID, aliasIDs, cacheKey, fallbackKey, aliasKeys, isSubagent, now, entry)
 	}
+
+	available = s.opusAffinityCandidates(provider, model, available, fallbackAuths)
 
 	agProviders, isAG := antigravityAffinityProviders(provider, availabilityCandidates)
 	matchedSessionID, matchedAliases, cachedAuthID, cachedCrossAccount, cacheHit := s.cache.GetAndRefreshWithBinding(cacheKey)
@@ -2343,6 +2344,11 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 		return nil, true, errAvailable
 	}
 
+	fallbackAuths := highestPriorityAuths(available)
+	if !isKeepalive {
+		available = s.opusAffinityCandidates(provider, model, available, fallbackAuths)
+	}
+
 	var agNamespace string
 	if lcpProvider == "mixed" {
 		if _, hasAG := antigravityAffinityProviders(provider, auths); hasAG || (isKeepalive && isAntigravityKeepaliveMarked(opts.Metadata)) {
@@ -2546,7 +2552,6 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 	if errAvailable != nil {
 		return nil, true, errAvailable
 	}
-	fallbackAuths := highestPriorityAuths(available)
 	auth, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
 	if errPick != nil {
 		return nil, true, errPick
@@ -2669,6 +2674,24 @@ func preferAntigravityLCPMatch(baseMatch, agMatch cliproxysession.MerklePrefixMa
 		return agMatch.PrefixLength > baseMatch.PrefixLength
 	}
 	return agMatch.AccessNumber > baseMatch.AccessNumber
+}
+
+// Let the normal reselection path move Opus back to Antigravity. The manager
+// has already removed candidates in cooldown or refused for this request.
+func (s *SessionAffinitySelector) opusAffinityCandidates(provider, model string, available, preferred []*Auth) []*Auth {
+	if s.rebindOnNever || provider != "mixed" || canonicalModelLookupKey(model) != "claude-opus-5-5" ||
+		len(preferred) == 0 || len(preferred) == len(available) {
+		return available
+	}
+	for _, auth := range preferred {
+		if !isAntigravityAuth(auth) {
+			return available
+		}
+	}
+	preferredPriority := authPriority(preferred[0])
+	return slices.DeleteFunc(slices.Clone(available), func(auth *Auth) bool {
+		return authPriority(auth) < preferredPriority && canonicalSchedulingProvider(executorKeyFromAuth(auth)) == "claude"
+	})
 }
 
 func isAntigravityAuth(auth *Auth) bool {
