@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -116,6 +117,115 @@ func TestManagerSessionAffinityPreservesBindingAcrossHigherPriorityRecovery(t *t
 			if got := pick(opts); got.ID != highID {
 				t.Fatalf("binding after bound auth became unavailable = %q, want %q", got.ID, highID)
 			}
+		})
+	}
+}
+
+func TestOpusSessionReturnsToAntigravityAfterCooldown(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	for _, tc := range []struct {
+		name, model, agModel         string
+		stream, prefix, wantFailback bool
+	}{
+		{name: "opus", model: "claude-opus-5-5", agModel: "claude-opus-5-5-high", wantFailback: true},
+		{name: "opus_stream", model: "claude-opus-5-5(high)", agModel: "claude-opus-5-5-high", stream: true, wantFailback: true},
+		{name: "opus_prefix", model: "claude-opus-5-5", agModel: "claude-opus-5-5-high", prefix: true, wantFailback: true},
+		{name: "sonnet", model: "claude-sonnet-5-5", agModel: "claude-sonnet-5-5-high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+				Fallback: &FillFirstSelector{},
+				RebindOn: SessionAffinityRebindOnQuota,
+			})
+			t.Cleanup(selector.Stop)
+			manager := NewManager(nil, selector, nil)
+			route := canonicalModelKey(tc.model)
+			manager.SetOAuthModelAlias(map[string][]internalconfig.OAuthModelAlias{
+				"antigravity": {{Name: tc.agModel, Alias: route, Fork: true, ForceMapping: true}},
+			})
+
+			var calls []string
+			limited := false
+			retryAfter := time.Hour
+			execute := func(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+				calls = append(calls, auth.Provider)
+				if AntigravityCreditsRequested(ctx) {
+					t.Error("unexpected paid credit attempt")
+				}
+				if auth.Provider == "antigravity" && limited {
+					return cliproxyexecutor.Response{}, antigravityPolicyStopStatusErr{
+						code:       http.StatusTooManyRequests,
+						msg:        `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`,
+						retryAfter: &retryAfter,
+					}
+				}
+				return cliproxyexecutor.Response{Payload: []byte("ok")}, nil
+			}
+
+			agID := "opus-failback-antigravity"
+			for _, candidate := range []*Auth{
+				{ID: agID, Provider: "antigravity", Status: StatusActive, Attributes: map[string]string{"priority": "10"}},
+				{ID: "opus-failback-claude", Provider: "claude", Status: StatusActive},
+			} {
+				manager.RegisterExecutor(&antigravityPolicyStopTestExecutor{id: candidate.Provider, execFn: execute})
+				reg := registry.GetGlobalRegistry()
+				reg.RegisterClient(candidate.ID, candidate.Provider, []*registry.ModelInfo{{ID: route}})
+				t.Cleanup(func() { reg.UnregisterClient(candidate.ID) })
+				if _, err := manager.Register(t.Context(), candidate); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			check := func(want ...string) {
+				t.Helper()
+				calls = nil
+				body := []byte(`{"messages":[{"role":"user","content":"Inspect the project."},{"role":"assistant","content":"I checked the project."},{"role":"user","content":"Summarize the result."}]}`)
+				opts := cliproxyexecutor.Options{
+					Stream: tc.stream, SourceFormat: sdktranslator.FormatClaude, OriginalRequest: body,
+				}
+				if tc.prefix {
+					opts.Metadata = map[string]any{cliproxyexecutor.CallerScopeMetadataKey: t.Name()}
+				} else {
+					opts.Headers = http.Header{}
+					opts.Headers.Set("X-Claude-Code-Session-Id", "opus-failback-session")
+				}
+				req := cliproxyexecutor.Request{Model: tc.model, Payload: body}
+				providers := []string{"antigravity", "claude"}
+				if tc.stream {
+					result, err := manager.ExecuteStream(t.Context(), providers, req, opts)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for chunk := range result.Chunks {
+						if chunk.Err != nil {
+							t.Fatal(chunk.Err)
+						}
+					}
+				} else if _, err := manager.Execute(t.Context(), providers, req, opts); err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(calls, want) {
+					t.Fatalf("attempts = %v, want %v", calls, want)
+				}
+			}
+
+			check("antigravity")
+			limited = true
+			check("antigravity", "claude")
+			check("claude")
+
+			expireSessionAffinityPriorityModelCooldown(t, manager, agID, tc.agModel)
+			if !tc.wantFailback {
+				check("claude")
+				return
+			}
+			check("antigravity", "claude")
+			check("claude")
+
+			expireSessionAffinityPriorityModelCooldown(t, manager, agID, tc.agModel)
+			limited = false
+			check("antigravity")
+			check("antigravity")
 		})
 	}
 }
