@@ -1,7 +1,7 @@
 # Mixed-pool cooldown reset fork
 
 This branch is based on CLIProxyAPI v8.1.9, commit
-`bdf40d521`. It adds five commits:
+`bdf40d521`. The fork changes include:
 
 1. `fix(claude): report the pool reset for mixed-provider cooldowns` is the
    upstream candidate. With passthrough headers enabled, a 429 for an exhausted
@@ -29,6 +29,10 @@ This branch is based on CLIProxyAPI v8.1.9, commit
 5. When Antigravity sends the quota 429 after stream startup and the handler
    retries before sending any output, a route that may fail over also skips
    Antigravity accounts and paid credits on that retry.
+6. The shared `claude-opus-5-5` route returns a session from Claude to
+   higher-priority Antigravity as soon as Antigravity can be tried again. If
+   Antigravity still reports quota exhaustion, the request falls back to Claude
+   and respects the new cooldown.
 
 Known gaps inherited from v8.1.9: the handler's stream startup retry treats a
 429 or 403 that Antigravity sends after startup as retryable. Where failover is
@@ -123,7 +127,7 @@ existing Homebrew service. The formula is pinned so `brew upgrade` does not
 replace it. Before each swap, the previous binary, config, and a rollback
 script are saved under `~/.local/share/cliproxyapi-fork/backups/`.
 
-To update, rebase the five commits onto the next upstream release, rerun the checks
+To update, rebase the fork commits onto the next upstream release, rerun the checks
 above, then rebuild and swap. If upstream ships equivalent behavior, run the
 oldest rollback script to restore the stock binary, then `brew upgrade
 cliproxyapi`.
