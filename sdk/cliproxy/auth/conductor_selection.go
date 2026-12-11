@@ -3733,10 +3733,13 @@ type poolAvailabilitySnapshot struct {
 	hasQuotaCooldown  bool
 	totalCandidates   int
 	otherCandidates   int
-	// coolingCandidates counts candidates in a quota cooldown; candidates are
-	// every eligible candidate scanned, for describing a Claude usage limit.
+	// coolingCandidates counts candidates in a quota cooldown.
 	coolingCandidates int
-	candidates        []*Auth
+	// claudeCooldown and claudeSignals describe a Claude usage limit when every
+	// candidate is cooling down. They are read while m.mu is held, because
+	// the cooldown state they read is updated under the same lock.
+	claudeCooldown bool
+	claudeSignals  map[string]string
 }
 
 func (m *Manager) inspectPoolAvailabilityForModelAt(
@@ -3770,6 +3773,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 	hasExcluded := len(excluded) > 0
 
 	var snap poolAvailabilitySnapshot
+	var candidates []*Auth
 	for _, candidate := range m.auths {
 		if isAuthDisabled(candidate) {
 			continue
@@ -3802,7 +3806,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 			continue
 		}
 		snap.totalCandidates++
-		snap.candidates = append(snap.candidates, candidate)
+		candidates = append(candidates, candidate)
 		isOther := false
 		if hasExcluded {
 			_, isExcluded := excluded[candidate.ID]
@@ -3838,6 +3842,11 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 			}
 		}
 	}
+	if !snap.hasUnblocked && snap.totalCandidates > 0 && snap.coolingCandidates == snap.totalCandidates {
+		snap.claudeCooldown, snap.claudeSignals = claudeCooldownMetadataForAuths(ctx, candidates, func(candidate *Auth) string {
+			return m.selectionModelForAuth(candidate, model)
+		}, now, opts.Headers)
+	}
 	return snap
 }
 
@@ -3869,15 +3878,7 @@ func (m *Manager) poolCooldownForModelAt(ctx context.Context, providers []string
 		return poolCooldown{hasUnblocked: true}
 	}
 	if snap.totalCandidates > 0 && snap.hasQuotaCooldown && !snap.earliest.IsZero() {
-		pool := poolCooldown{earliest: snap.earliest, ok: true}
-		// Like the cooldown 429s that follow, describe a Claude usage limit only
-		// when every candidate is cooling down.
-		if snap.coolingCandidates == snap.totalCandidates {
-			pool.claudeCooldown, pool.claudeSignals = claudeCooldownMetadataForAuths(ctx, snap.candidates, func(candidate *Auth) string {
-				return m.selectionModelForAuth(candidate, model)
-			}, now, opts.Headers)
-		}
-		return pool
+		return poolCooldown{earliest: snap.earliest, ok: true, claudeCooldown: snap.claudeCooldown, claudeSignals: snap.claudeSignals}
 	}
 	return poolCooldown{}
 }
