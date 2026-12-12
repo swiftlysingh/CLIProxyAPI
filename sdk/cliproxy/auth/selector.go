@@ -112,6 +112,9 @@ type modelCooldownError struct {
 	cause          error
 	claudeCooldown bool
 	claudeSignals  map[string]string
+	// poolExhausted is true when selection found every eligible candidate in
+	// cooldown, as opposed to a cooldown reported for a single credential.
+	poolExhausted bool
 }
 
 // NewModelCooldownError creates an error representing model-level cooldown.
@@ -124,9 +127,12 @@ func newModelCooldownError(model, provider string, resetIn time.Duration) *model
 }
 
 func newModelCooldownErrorWithCause(model, provider string, resetIn time.Duration, cause error) *modelCooldownError {
-	return newModelCooldownErrorForCandidates(model, provider, resetIn, cause, isClaudeCooldownProvider(provider), nil)
+	err := newModelCooldownErrorForCandidates(model, provider, resetIn, cause, isClaudeCooldownProvider(provider), nil)
+	err.poolExhausted = false
+	return err
 }
 
+// newModelCooldownErrorForCandidates reports that every eligible candidate is cooling down.
 func newModelCooldownErrorForCandidates(model, provider string, resetIn time.Duration, cause error, claudeCooldown bool, claudeSignals map[string]string) *modelCooldownError {
 	if resetIn < 0 {
 		resetIn = 0
@@ -138,6 +144,7 @@ func newModelCooldownErrorForCandidates(model, provider string, resetIn time.Dur
 		cause:          cause,
 		claudeCooldown: claudeCooldown,
 		claudeSignals:  maps.Clone(claudeSignals),
+		poolExhausted:  true,
 	}
 }
 
@@ -1837,10 +1844,9 @@ func (s *SessionAffinitySelector) Trees() *cliproxysession.InMemorySessionTreeSt
 // are absolute authority. Requests without those signals use the Merkle LCP
 // matcher before retaining the legacy derived/hash fallback behavior.
 //
-// An established binding outranks credential priority: a bound credential that is still
-// available is reused even when a higher-priority credential recovers. Credential priority
-// applies to cold bindings, requests without a session, and genuine bound-credential
-// failover, so the fallback selector only ever receives the highest available priority tier.
+// An established binding normally outranks credential priority. The mixed Opus 5.5
+// route can return from Claude to higher-priority Antigravity when it becomes eligible.
+// Cold bindings and reselections only use the highest available priority tier.
 //
 // Note: The cache key includes provider, session ID, and model to handle cases where
 // a session uses multiple models (e.g., gemini-2.5-pro and gemini-3-flash-preview)
@@ -2070,6 +2076,8 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	if isKeepalive {
 		return s.pickAntigravityKeepaliveReadOnly(ctx, provider, model, opts, availabilityCandidates, available, err, primaryID, fallbackID, aliasIDs, cacheKey, fallbackKey, aliasKeys, isSubagent, now, entry)
 	}
+
+	available = s.opusAffinityCandidates(provider, model, available, fallbackAuths)
 
 	agProviders, isAG := antigravityAffinityProviders(provider, availabilityCandidates)
 	preferExactModel := s.hasPerModelRebindNever()
@@ -2626,6 +2634,11 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 		return nil, true, errAvailable
 	}
 
+	fallbackAuths := highestPriorityAuths(available)
+	if !isKeepalive {
+		available = s.opusAffinityCandidates(provider, model, available, fallbackAuths)
+	}
+
 	preferExactModel := s.hasPerModelRebindNever()
 	var agNamespace string
 	if lcpProvider == "mixed" || (preferExactModel && lcpProvider == "antigravity") {
@@ -2838,7 +2851,6 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 	if errAvailable != nil {
 		return nil, true, errAvailable
 	}
-	fallbackAuths := highestPriorityAuths(available)
 	auth, errPick := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, reservation)
 	if errPick != nil {
 		return nil, true, errPick
@@ -3022,6 +3034,24 @@ func preferAntigravityLCPMatch(baseMatch, agMatch cliproxysession.MerklePrefixMa
 		return agMatch.PrefixLength > baseMatch.PrefixLength
 	}
 	return agMatch.AccessNumber > baseMatch.AccessNumber
+}
+
+// Let the normal reselection path move Opus back to Antigravity. The manager
+// has already removed candidates in cooldown or refused for this request.
+func (s *SessionAffinitySelector) opusAffinityCandidates(provider, model string, available, preferred []*Auth) []*Auth {
+	if s.rebindNeverForModel(model) || provider != "mixed" || canonicalModelLookupKey(model) != "claude-opus-5-5" ||
+		len(preferred) == 0 || len(preferred) == len(available) {
+		return available
+	}
+	for _, auth := range preferred {
+		if !isAntigravityAuth(auth) {
+			return available
+		}
+	}
+	preferredPriority := authPriority(preferred[0])
+	return slices.DeleteFunc(slices.Clone(available), func(auth *Auth) bool {
+		return authPriority(auth) < preferredPriority && canonicalSchedulingProvider(executorKeyFromAuth(auth)) == "claude"
+	})
 }
 
 func isAntigravityAuth(auth *Auth) bool {

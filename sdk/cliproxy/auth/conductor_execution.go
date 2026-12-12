@@ -525,7 +525,8 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 			if isAntigravityCredentialReplayError(errExec) && (lastErr != nil || preferredUpstreamErr != nil) {
 				return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
 			}
-			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
+			errOut := unwrapExecutionBoundaryError(errExec)
+			return cliproxyexecutor.Response{}, m.annotateTerminalQuotaError(ctx, normalized, retryModel, opts, errOut, selectionCooldownDeadline)
 		}
 		if isCredentialTerminatedError(errExec) {
 			if preferredUpstreamErr == nil {
@@ -699,7 +700,8 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 			if isAntigravityCredentialReplayError(errExec) && (lastErr != nil || preferredUpstreamErr != nil) {
 				return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
 			}
-			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
+			errOut := unwrapExecutionBoundaryError(errExec)
+			return cliproxyexecutor.Response{}, m.annotateTerminalQuotaError(ctx, normalized, retryModel, opts, errOut, selectionCooldownDeadline)
 		}
 		if isCredentialTerminatedError(errExec) {
 			if preferredUpstreamErr == nil {
@@ -847,7 +849,11 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 			// Keep stopped/terminated bootstrap failures as direct errors carrying
 			// upstream headers via streamHeaderError rather than streamErrorResult so
 			// outer bootstrap retries cannot replay an explicitly stopped request.
-			return nil, unwrapStoppedStreamError(errStream)
+			errOut := unwrapStoppedStreamError(errStream)
+			if !m.HomeEnabled() {
+				errOut = m.annotateTerminalQuotaError(ctx, normalized, retryModel, opts, errOut, selectionCooldownDeadline)
+			}
+			return nil, errOut
 		}
 		if !m.HomeEnabled() {
 			observeSelectionCooldownDeadline(&selectionCooldownDeadline, errStream, time.Now())
@@ -1069,6 +1075,7 @@ func isAntigravityRetryDelayCeilingExceeded(provider string, retryAfter *time.Du
 }
 
 type requestRefusedAuthsContextKey struct{}
+type antigravityQuotaRefusalContextKey struct{}
 type requestRetryRefusedAuthsContextKey struct{}
 
 func withRequestRefusedAuths(ctx context.Context) context.Context {
@@ -1081,7 +1088,88 @@ func withRequestRefusedAuths(ctx context.Context) context.Context {
 	if _, ok := ctx.Value(requestRetryRefusedAuthsContextKey{}).(map[string]struct{}); !ok {
 		ctx = context.WithValue(ctx, requestRetryRefusedAuthsContextKey{}, make(map[string]struct{}))
 	}
-	return ctx
+	return WithRequestAntigravityQuotaRefusal(ctx)
+}
+
+// WithRequestAntigravityQuotaRefusal shares Antigravity quota refusals across
+// successive manager calls for the same request, including stream startup retries.
+func WithRequestAntigravityQuotaRefusal(ctx context.Context) context.Context {
+	if antigravityQuotaRefusal(ctx) != nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, antigravityQuotaRefusalContextKey{}, new(atomic.Bool))
+}
+
+func antigravityQuotaRefusal(ctx context.Context) *atomic.Bool {
+	if ctx == nil {
+		return nil
+	}
+	refusal, _ := ctx.Value(antigravityQuotaRefusalContextKey{}).(*atomic.Bool)
+	return refusal
+}
+
+func requestProviderRefused(ctx context.Context, provider string) bool {
+	refusal := antigravityQuotaRefusal(ctx)
+	return refusal != nil && refusal.Load() && isAntigravityProvider(provider)
+}
+
+func providersForRequest(ctx context.Context, providers []string) []string {
+	if !requestProviderRefused(ctx, "antigravity") {
+		return providers
+	}
+	eligible := make([]string, 0, len(providers))
+	for _, provider := range providers {
+		if !requestProviderRefused(ctx, provider) {
+			eligible = append(eligible, provider)
+		}
+	}
+	return eligible
+}
+
+func (m *Manager) antigravityQuotaRouting(providers []string, model string, enabled bool) (mixedRoute, canRebind bool) {
+	if !enabled {
+		return false, false
+	}
+	for _, provider := range providers {
+		if key := canonicalSchedulingProvider(provider); key != "" && key != "antigravity" && key != "mixed" {
+			affinity, _ := m.Selector().(*SessionAffinitySelector)
+			return true, affinity == nil || !affinity.rebindNeverForModel(model)
+		}
+	}
+	return false, false
+}
+
+// Keep mixed-route policy local so signed requests and single-provider routes
+// can use upstream's credential-specific retries.
+func isAntigravityMixedRouteError(ctx context.Context, provider string, err error, enabled bool) bool {
+	if !enabled || !isAntigravityProvider(provider) {
+		return false
+	}
+	switch statusCodeFromError(err) {
+	case http.StatusPaymentRequired:
+		return true
+	case http.StatusUnauthorized:
+		return isInvalidGrantError(err)
+	case http.StatusTooManyRequests:
+		return !requestAttemptedAuthsFromContext(ctx).hasSignedRequestMaterial() &&
+			committedAntigravityCredentialID(ctx) == "" &&
+			isAntigravityHardQuota429(err) && classifyAntigravityPolicyStopForProvider(provider, err) == antigravityPolicyStopNone
+	default:
+		return false
+	}
+}
+
+// Called after recording the result so the exhausted credential retains its cooldown.
+func refuseAntigravityQuotaForRequest(ctx context.Context, provider string, err error, allowFailover bool) bool {
+	refusal := antigravityQuotaRefusal(ctx)
+	if refusal == nil || statusCodeFromError(err) != http.StatusTooManyRequests || !isAntigravityMixedRouteError(ctx, provider, err, allowFailover) {
+		return false
+	}
+	refusal.Store(true)
+	return true
 }
 
 func requestRefusedAuthsFromContext(ctx context.Context) map[string]struct{} {
@@ -1929,6 +2017,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	lastAttemptedAuthID := ""
 	var lastErr error
 	var upstreamErr error
+nextCredential:
 	for {
 		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
 			if lastErr != nil {
@@ -2192,7 +2281,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				action, okAction := matchRequestScopedErrorAction(auth, errExec, m.requestScopedErrorConfig(execCtx))
 				applyRequestScopedActionToResult(errExec, action, okAction, &result)
-				if okAction && !isRequestStopError(errExec) && !isAntigravityTerminalPolicyStopError(provider, errExec) && !isRequestScopedStop(action, okAction) {
+				mixedAntigravityRoute, allowQuotaFailover := m.antigravityQuotaRouting(providers, routeModel, !homeMode && !isAntigravityKeepalive)
+				terminalAntigravityError := isAntigravityTerminalPolicyStopError(provider, errExec) || isAntigravityMixedRouteError(ctx, provider, errExec, mixedAntigravityRoute)
+				if okAction && !isRequestStopError(errExec) && !terminalAntigravityError && !isRequestScopedStop(action, okAction) {
 					errExec = wrapRequestScopedContinueError(errExec)
 				}
 				if isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error) {
@@ -2209,7 +2300,15 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				if isRequestStopError(errExec) {
 					return cliproxyexecutor.Response{}, errExec
 				}
-				if isAntigravityTerminalPolicyStopError(provider, errExec) {
+				if terminalAntigravityError {
+					if !isRequestScopedStop(action, okAction) && refuseAntigravityQuotaForRequest(ctx, provider, errExec, allowQuotaFailover) {
+						lastErr = errExec
+						// Allow one cross-provider attempt even if Antigravity filled the credential limit.
+						if maxRetryCredentials > 0 && len(attempted) == maxRetryCredentials {
+							maxRetryCredentials++
+						}
+						continue nextCredential
+					}
 					return cliproxyexecutor.Response{}, wrapRequestStopError(errExec)
 				}
 				if okAction {
@@ -2294,6 +2393,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 	lastAttemptedAuthID := ""
 	var lastErr error
 	var upstreamErr error
+nextCredential:
 	for {
 		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
 			if lastErr != nil {
@@ -2542,7 +2642,9 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				// explicit 501 / unsupported-capability error. Record the failure
 				// for hooks and metrics without suspending a model that remains
 				// usable through the messages endpoint.
-				if okAction && !isRequestStopError(errExec) && !isAntigravityTerminalPolicyStopError(provider, errExec) && !isRequestScopedStop(action, okAction) {
+				mixedAntigravityRoute, allowQuotaFailover := m.antigravityQuotaRouting(providers, routeModel, !homeMode)
+				terminalAntigravityError := isAntigravityTerminalPolicyStopError(provider, errExec) || isAntigravityMixedRouteError(ctx, provider, errExec, mixedAntigravityRoute)
+				if okAction && !isRequestStopError(errExec) && !terminalAntigravityError && !isRequestScopedStop(action, okAction) {
 					errExec = wrapRequestScopedContinueError(errExec)
 				}
 				if isCountTokensEndpointNotFoundError(errExec, execReq.Model) && (result.Error == nil || result.Error.Code != ErrorCodeForceCooldown) {
@@ -2562,7 +2664,15 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				if isRequestStopError(errExec) {
 					return cliproxyexecutor.Response{}, errExec
 				}
-				if isAntigravityTerminalPolicyStopError(provider, errExec) {
+				if terminalAntigravityError {
+					if !isRequestScopedStop(action, okAction) && refuseAntigravityQuotaForRequest(ctx, provider, errExec, allowQuotaFailover) {
+						lastErr = errExec
+						// Allow one cross-provider attempt even if Antigravity filled the credential limit.
+						if maxRetryCredentials > 0 && len(attempted) == maxRetryCredentials {
+							maxRetryCredentials++
+						}
+						continue nextCredential
+					}
 					return cliproxyexecutor.Response{}, wrapRequestStopError(errExec)
 				}
 				if okAction {
@@ -3088,7 +3198,8 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				}
 			}
 		}
-		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, onHomeStreamAttempt)
+		mixedAntigravityRoute, allowQuotaFailover := m.antigravityQuotaRouting(providers, routeModel, !homeMode && !isAntigravityKeepalive)
+		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, mixedAntigravityRoute, allowQuotaFailover, onHomeStreamAttempt)
 		if errStream != nil {
 			errStream = markAttemptProvider(errStream, provider)
 			if statusCodeFromError(errStream) == http.StatusPaymentRequired && auth != nil {
@@ -3121,6 +3232,14 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				continue
 			}
 			syncPreferredUpstreamError(&upstreamErr, errStream)
+			if requestProviderRefused(ctx, provider) {
+				lastErr = errStream
+				// Allow one cross-provider attempt even if Antigravity filled the credential limit.
+				if maxRetryCredentials > 0 && len(attempted) == maxRetryCredentials {
+					maxRetryCredentials++
+				}
+				continue
+			}
 			if isTerminalRequestStopErrorForProvider(provider, errStream) || isTOSViolationErrorForProvider(provider, errStream) || (!IsRequestScopedContinueError(errStream) && ((!isCredentialScopedError(errStream) && isRequestInvalidError(errStream)) || cliproxyexecutor.IsUpstreamWebsocketTurnError(errStream))) {
 				// Only redispatch needs a release acknowledgement. Preserve the final
 				// response even when Home cannot acknowledge the released admission.
