@@ -2400,24 +2400,21 @@ func isAntigravityTerminalPolicyStopError(provider string, err error) bool {
 		return isTerminalUnauthorizedError(err)
 	case http.StatusBadRequest:
 		return hasRPC && rpcErr.IsScopeInsufficientForHTTPStatus(status)
-	case http.StatusTooManyRequests:
-		quota, strictDenial := classifyAntigravity429Stop(err)
-		return quota || strictDenial
 	default:
 		return false
 	}
 }
 
-func classifyAntigravity429Stop(err error) (quota, strictDenial bool) {
+func isAntigravityHardQuota429(err error) bool {
 	body := antigravityGoogleRPCErrorBodyFromError(err)
 	if rpcErr, ok := antigravity.ParseGoogleInBandRPCError([]byte(body)); ok {
 		if rpcErr.HasStrictDenial {
-			return false, true
+			return false
 		}
 		for _, reason := range rpcErr.ErrorInfoReasons {
 			switch reason {
 			case "QUOTA_EXHAUSTED", "QUOTA_ENDPOINT_EXHAUSTED", "QUOTA_PRODUCT_EXHAUSTED", "QUOTA_RECIPE_EXHAUSTED":
-				return true, false
+				return true
 			}
 		}
 		body = rpcErr.Message
@@ -2426,7 +2423,7 @@ func classifyAntigravity429Stop(err error) (quota, strictDenial bool) {
 	}
 	lower := strings.ToLower(body)
 	return hasAntigravityHardQuotaMessageText(body) ||
-		!isTransientRateLimitError(err) && hasExplicitAntigravityQuotaPhrase(lower) && !hasAntigravityRateLimitPhrase(lower), false
+		!isTransientRateLimitError(err) && hasExplicitAntigravityQuotaPhrase(lower) && !hasAntigravityRateLimitPhrase(lower)
 }
 
 // IsAntigravityValidationRequiredError reports whether err is a 403 VALIDATION_REQUIRED challenge.

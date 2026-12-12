@@ -390,7 +390,7 @@ func TestClaudeMixedProviderAntigravityQuotaStopReportsPoolReset(t *testing.T) {
 			}{
 				{name: "healthy", wantStatus: 200, wantClaudeCalls: 1},
 				{name: "healthy_sibling", sibling: true, wantStatus: 200, wantClaudeCalls: 1},
-				{name: "antigravity_only", sibling: true, single: true, wantStatus: 429},
+				{name: "antigravity_only", sibling: true, single: true, wantStatus: 200},
 				{name: "cooling_claude_with_ready_sibling", sibling: true, claudeCooling: shortCooldown, wantStatus: 429},
 				{name: "claude_cooling_shorter", claudeCooling: shortCooldown, wantStatus: 429, wantReset: shortCooldown},
 				{name: "claude_cooling_longer", claudeCooling: longCooldown, wantStatus: 429, wantReset: agCooldown},
@@ -530,13 +530,16 @@ func TestClaudeMixedProviderAntigravityQuotaStopReportsPoolReset(t *testing.T) {
 						t.Fatalf("HTTP %d, want %d, calls %v, body %s", rec.Code, tc.wantStatus, calls, rec.Body)
 					}
 					wantCalls := []string{agID}
+					if tc.single {
+						wantCalls = append(wantCalls, siblingID)
+					}
 					if tc.wantClaudeCalls > 0 {
 						wantCalls = append(wantCalls, claudeID)
 					}
 					if !slices.Equal(calls, wantCalls) || creditsCalls != 0 {
 						t.Fatalf("calls %v, want %v, paid calls %d, want 0", calls, wantCalls, creditsCalls)
 					}
-					if tc.wantStatus == 200 && !strings.Contains(rec.Body.String(), `"id":"claude"`) {
+					if tc.wantClaudeCalls > 0 && tc.wantStatus == 200 && !strings.Contains(rec.Body.String(), `"id":"claude"`) {
 						t.Fatalf("Claude response missing from %s", rec.Body)
 					}
 					if tc.wantReset > 0 {

@@ -475,7 +475,7 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 					poolModel = resultModel
 				}
 				chunk.Err = m.AnnotateMidStreamOverloadRetryAfter(ctx, poolProviders, poolModel, opts, active.ID, chunk.Err)
-				terminalAntigravityError := isAntigravityTerminalPolicyStopError(provider, chunk.Err)
+				terminalAntigravityError := isAntigravityTerminalPolicyStopError(provider, chunk.Err) || isAntigravityMixedRouteError(ctx, provider, chunk.Err, allowAntigravityQuotaFailover)
 				if terminalAntigravityError && !isRequestStopError(chunk.Err) && !isRequestScopedStop(action, okAction) {
 					refuseAntigravityQuotaForRequest(ctx, provider, chunk.Err, allowAntigravityQuotaFailover)
 				}
@@ -1232,7 +1232,8 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			applyRequestScopedActionToResult(errStream, action, okAction, &result)
 			m.recordExecutionResult(execCtx, result, auth, ephemeralResult)
 			errStream = annotateTrustedRetryAfterByHint(errStream)
-			if okAction && !isRequestStopError(errStream) && !isAntigravityTerminalPolicyStopError(provider, errStream) && !isRequestScopedStop(action, okAction) {
+			terminalAntigravityError := isAntigravityTerminalPolicyStopError(provider, errStream) || isAntigravityMixedRouteError(ctx, provider, errStream, allowAntigravityQuotaFailover)
+			if okAction && !isRequestStopError(errStream) && !terminalAntigravityError && !isRequestScopedStop(action, okAction) {
 				errStream = wrapRequestScopedContinueError(errStream)
 			}
 			if hasUpstreamExecutionAttempt(errStream) {
@@ -1243,7 +1244,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			if isRequestStopError(errStream) {
 				return nil, errStream
 			}
-			if isAntigravityTerminalPolicyStopError(provider, errStream) {
+			if terminalAntigravityError {
 				if !isRequestScopedStop(action, okAction) && refuseAntigravityQuotaForRequest(ctx, provider, errStream, allowAntigravityQuotaFailover) {
 					return nil, errStream
 				}
@@ -1354,6 +1355,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				}
 			}
 			action, okAction := matchRequestScopedErrorAction(auth, bootstrapErr, m.requestScopedErrorConfig(execCtx))
+			terminalAntigravityError := isAntigravityTerminalPolicyStopError(provider, bootstrapErr) || isAntigravityMixedRouteError(ctx, provider, bootstrapErr, allowAntigravityQuotaFailover)
 			if okAction {
 				rerr := resultErrorFromError(bootstrapErr)
 				result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
@@ -1369,7 +1371,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					syncPreferredUpstreamError(&upstreamErr, headerErr)
 					return nil, headerErr
 				}
-				if isAntigravityTerminalPolicyStopError(provider, bootstrapErr) {
+				if terminalAntigravityError {
 					headerErr := newStreamHeaderError(bootstrapErr, streamResult.Headers)
 					syncPreferredUpstreamError(&upstreamErr, headerErr)
 					if !isRequestScopedStop(action, okAction) && refuseAntigravityQuotaForRequest(ctx, provider, bootstrapErr, allowAntigravityQuotaFailover) {
@@ -1395,7 +1397,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				}
 				continue
 			}
-			if isTerminalRequestStopErrorForProvider(provider, bootstrapErr) || isTOSViolationErrorForProvider(provider, bootstrapErr) || (!isCredentialScopedError(bootstrapErr) && isRequestInvalidError(bootstrapErr)) || cliproxyexecutor.IsUpstreamWebsocketTurnError(bootstrapErr) {
+			if terminalAntigravityError || isTerminalRequestStopErrorForProvider(provider, bootstrapErr) || isTOSViolationErrorForProvider(provider, bootstrapErr) || (!isCredentialScopedError(bootstrapErr) && isRequestInvalidError(bootstrapErr)) || cliproxyexecutor.IsUpstreamWebsocketTurnError(bootstrapErr) {
 				rerr := resultErrorFromError(bootstrapErr)
 				result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 				result.RetryAfter = retryAfterFromError(bootstrapErr)
@@ -1407,7 +1409,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				bootstrapErr = annotateTrustedRetryAfterByHint(bootstrapErr)
 				syncPreferredUpstreamError(&upstreamErr, bootstrapErr)
 				headerErr := newStreamHeaderError(bootstrapErr, streamResult.Headers)
-				if isAntigravityTerminalPolicyStopError(provider, bootstrapErr) && !isRequestStopError(bootstrapErr) {
+				if terminalAntigravityError && !isRequestStopError(bootstrapErr) {
 					if refuseAntigravityQuotaForRequest(ctx, provider, bootstrapErr, allowAntigravityQuotaFailover) {
 						return nil, headerErr
 					}

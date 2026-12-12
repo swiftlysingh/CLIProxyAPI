@@ -17,11 +17,11 @@ This branch is based on CLIProxyAPI v8.1.22, commit `f54522960`.
 3. The fork-only failover commit lets a mixed route try another provider on the
    same request after Antigravity returns a hard quota 429. It records the
    cooldown and can rebind a session to Claude with quota-based session
-   affinity. This covers messages, stream startup, and token counting. Home
-   mode, prompt-cache keepalives, session affinity with rebind set to
-   `never`, and Antigravity-only routes keep the terminal quota stop. Policy,
-   auth, and billing stops remain terminal. If the pool is exhausted, the
-   final 429 still reports the earliest pool reset.
+   affinity. This covers messages, stream startup, and token counting.
+   Signed requests, Home mode, keepalives, Antigravity-only routes, and routes
+   with rebind set to `never` use upstream's credential rules. Explicit policy,
+   invalid grant, and billing denials remain terminal in the mixed route. If
+   the pool is exhausted, the final 429 reports its earliest reset.
 4. After a quota 429 allows failover, the proxy skips Antigravity accounts and
    paid credits for the rest of the request, including handler stream startup
    retries.
@@ -79,10 +79,8 @@ go build -o cli-proxy-api ./cmd/server
 go test ./sdk/api/handlers/claude/ ./sdk/cliproxy/auth/
 ```
 
-`go test ./...` also fails in six packages on clean v8.1.9: the Antigravity
-credits tests, `internal/pluginhost`, `internal/util`, `sdk/api/handlers`, and
-`sdk/api/handlers/openai`. Compare against the clean tag before blaming the
-fork.
+The embedded Codex catalog test for GPT-5.5 audio also fails on clean
+v8.1.22. Compare future full-suite failures against the clean tag.
 
 The E2E harness uses fake local accounts and a temporary config. It does not
 read provider credentials or contact any provider.

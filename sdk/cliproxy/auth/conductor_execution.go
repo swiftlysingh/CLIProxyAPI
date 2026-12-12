@@ -1129,8 +1129,8 @@ func providersForRequest(ctx context.Context, providers []string) []string {
 	return eligible
 }
 
-func (m *Manager) canFailOverAntigravityQuota(providers []string) bool {
-	if affinity, ok := m.Selector().(*SessionAffinitySelector); ok && affinity != nil && affinity.rebindOnNever {
+func (m *Manager) canFailOverAntigravityQuota(providers []string, model string) bool {
+	if affinity, ok := m.Selector().(*SessionAffinitySelector); ok && affinity != nil && affinity.rebindNeverForModel(model) {
 		return false
 	}
 	for _, provider := range providers {
@@ -1141,19 +1141,34 @@ func (m *Manager) canFailOverAntigravityQuota(providers []string) bool {
 	return false
 }
 
-// Called only for terminal Antigravity errors after recording the attempt.
-func refuseAntigravityQuotaForRequest(ctx context.Context, provider string, err error, allowFailover bool) bool {
-	refusal := antigravityQuotaRefusal(ctx)
-	if !allowFailover || refusal == nil || !isAntigravityProvider(provider) ||
-		statusCodeFromError(err) != http.StatusTooManyRequests ||
-		classifyAntigravityPolicyStopForProvider(provider, err) != antigravityPolicyStopNone {
+// Keep mixed-route policy local so signed requests and single-provider routes
+// can use upstream's credential-specific retries.
+func isAntigravityMixedRouteError(ctx context.Context, provider string, err error, enabled bool) bool {
+	if !enabled || !isAntigravityProvider(provider) {
 		return false
 	}
-	quota, _ := classifyAntigravity429Stop(err)
-	if quota {
-		refusal.Store(true)
+	switch statusCodeFromError(err) {
+	case http.StatusPaymentRequired:
+		return true
+	case http.StatusUnauthorized:
+		return isInvalidGrantError(err)
+	case http.StatusTooManyRequests:
+		return !requestAttemptedAuthsFromContext(ctx).hasSignedRequestMaterial() &&
+			committedAntigravityCredentialID(ctx) == "" &&
+			isAntigravityHardQuota429(err) && classifyAntigravityPolicyStopForProvider(provider, err) == antigravityPolicyStopNone
+	default:
+		return false
 	}
-	return quota
+}
+
+// Called after recording the result so the exhausted credential retains its cooldown.
+func refuseAntigravityQuotaForRequest(ctx context.Context, provider string, err error, allowFailover bool) bool {
+	refusal := antigravityQuotaRefusal(ctx)
+	if refusal == nil || statusCodeFromError(err) != http.StatusTooManyRequests || !isAntigravityMixedRouteError(ctx, provider, err, allowFailover) {
+		return false
+	}
+	refusal.Store(true)
+	return true
 }
 
 func requestRefusedAuthsFromContext(ctx context.Context) map[string]struct{} {
@@ -2265,7 +2280,9 @@ nextCredential:
 				}
 				action, okAction := matchRequestScopedErrorAction(auth, errExec, m.requestScopedErrorConfig(execCtx))
 				applyRequestScopedActionToResult(errExec, action, okAction, &result)
-				if okAction && !isRequestStopError(errExec) && !isAntigravityTerminalPolicyStopError(provider, errExec) && !isRequestScopedStop(action, okAction) {
+				allowQuotaFailover := !homeMode && !isAntigravityKeepalive && m.canFailOverAntigravityQuota(providers, routeModel)
+				terminalAntigravityError := isAntigravityTerminalPolicyStopError(provider, errExec) || isAntigravityMixedRouteError(ctx, provider, errExec, allowQuotaFailover)
+				if okAction && !isRequestStopError(errExec) && !terminalAntigravityError && !isRequestScopedStop(action, okAction) {
 					errExec = wrapRequestScopedContinueError(errExec)
 				}
 				if isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error) {
@@ -2282,8 +2299,8 @@ nextCredential:
 				if isRequestStopError(errExec) {
 					return cliproxyexecutor.Response{}, errExec
 				}
-				if isAntigravityTerminalPolicyStopError(provider, errExec) {
-					if !isRequestScopedStop(action, okAction) && refuseAntigravityQuotaForRequest(ctx, provider, errExec, !homeMode && !isAntigravityKeepalive && m.canFailOverAntigravityQuota(providers)) {
+				if terminalAntigravityError {
+					if !isRequestScopedStop(action, okAction) && refuseAntigravityQuotaForRequest(ctx, provider, errExec, allowQuotaFailover) {
 						lastErr = errExec
 						// Allow one cross-provider attempt even if Antigravity filled the credential limit.
 						if maxRetryCredentials > 0 && len(attempted) == maxRetryCredentials {
@@ -2624,7 +2641,9 @@ nextCredential:
 				// explicit 501 / unsupported-capability error. Record the failure
 				// for hooks and metrics without suspending a model that remains
 				// usable through the messages endpoint.
-				if okAction && !isRequestStopError(errExec) && !isAntigravityTerminalPolicyStopError(provider, errExec) && !isRequestScopedStop(action, okAction) {
+				allowQuotaFailover := !homeMode && m.canFailOverAntigravityQuota(providers, routeModel)
+				terminalAntigravityError := isAntigravityTerminalPolicyStopError(provider, errExec) || isAntigravityMixedRouteError(ctx, provider, errExec, allowQuotaFailover)
+				if okAction && !isRequestStopError(errExec) && !terminalAntigravityError && !isRequestScopedStop(action, okAction) {
 					errExec = wrapRequestScopedContinueError(errExec)
 				}
 				if isCountTokensEndpointNotFoundError(errExec, execReq.Model) && (result.Error == nil || result.Error.Code != ErrorCodeForceCooldown) {
@@ -2644,8 +2663,8 @@ nextCredential:
 				if isRequestStopError(errExec) {
 					return cliproxyexecutor.Response{}, errExec
 				}
-				if isAntigravityTerminalPolicyStopError(provider, errExec) {
-					if !isRequestScopedStop(action, okAction) && refuseAntigravityQuotaForRequest(ctx, provider, errExec, !homeMode && m.canFailOverAntigravityQuota(providers)) {
+				if terminalAntigravityError {
+					if !isRequestScopedStop(action, okAction) && refuseAntigravityQuotaForRequest(ctx, provider, errExec, allowQuotaFailover) {
 						lastErr = errExec
 						// Allow one cross-provider attempt even if Antigravity filled the credential limit.
 						if maxRetryCredentials > 0 && len(attempted) == maxRetryCredentials {
@@ -3178,7 +3197,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				}
 			}
 		}
-		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, !homeMode && !isAntigravityKeepalive && m.canFailOverAntigravityQuota(providers), onHomeStreamAttempt)
+		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, !homeMode && !isAntigravityKeepalive && m.canFailOverAntigravityQuota(providers, routeModel), onHomeStreamAttempt)
 		if errStream != nil {
 			errStream = markAttemptProvider(errStream, provider)
 			if statusCodeFromError(errStream) == http.StatusPaymentRequired && auth != nil {
