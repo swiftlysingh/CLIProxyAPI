@@ -526,7 +526,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 				return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
 			}
 			errOut := unwrapExecutionBoundaryError(errExec)
-			return cliproxyexecutor.Response{}, m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, errOut, selectionCooldownDeadline)
+			return cliproxyexecutor.Response{}, m.annotateTerminalQuotaError(ctx, normalized, retryModel, opts, errOut, selectionCooldownDeadline)
 		}
 		if isCredentialTerminatedError(errExec) {
 			if preferredUpstreamErr == nil {
@@ -701,7 +701,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 				return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
 			}
 			errOut := unwrapExecutionBoundaryError(errExec)
-			return cliproxyexecutor.Response{}, m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, errOut, selectionCooldownDeadline)
+			return cliproxyexecutor.Response{}, m.annotateTerminalQuotaError(ctx, normalized, retryModel, opts, errOut, selectionCooldownDeadline)
 		}
 		if isCredentialTerminatedError(errExec) {
 			if preferredUpstreamErr == nil {
@@ -851,7 +851,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 			// outer bootstrap retries cannot replay an explicitly stopped request.
 			errOut := unwrapStoppedStreamError(errStream)
 			if !m.HomeEnabled() {
-				errOut = m.annotatePoolCooldownTerminalError(ctx, normalized, retryModel, opts, errOut, selectionCooldownDeadline)
+				errOut = m.annotateTerminalQuotaError(ctx, normalized, retryModel, opts, errOut, selectionCooldownDeadline)
 			}
 			return nil, errOut
 		}

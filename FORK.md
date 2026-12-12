@@ -1,7 +1,6 @@
 # Mixed-pool cooldown reset fork
 
-This branch is based on CLIProxyAPI v8.1.9, commit
-`bdf40d521`. The fork changes include:
+This branch is based on CLIProxyAPI v8.1.22, commit `f54522960`.
 
 1. `fix(claude): report the pool reset for mixed-provider cooldowns` is the
    upstream candidate. With passthrough headers enabled, a 429 for an exhausted
@@ -118,7 +117,7 @@ python3 test/e2e/claude_cooldown.py --binary ./cli-proxy-api \
 Build with the Homebrew config default:
 
 ```sh
-go build -ldflags "-X main.Version=8.1.9+mixed-pool-reset -X main.Commit=$(git rev-parse HEAD) \
+go build -ldflags "-X main.Version=8.1.22+mixed-pool-reset -X main.Commit=$(git rev-parse HEAD) \
   -X main.DefaultConfigPath=/opt/homebrew/etc/cliproxyapi.conf" -o cli-proxy-api ./cmd/server
 ```
 
