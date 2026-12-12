@@ -1129,16 +1129,17 @@ func providersForRequest(ctx context.Context, providers []string) []string {
 	return eligible
 }
 
-func (m *Manager) canFailOverAntigravityQuota(providers []string, model string) bool {
-	if affinity, ok := m.Selector().(*SessionAffinitySelector); ok && affinity != nil && affinity.rebindNeverForModel(model) {
-		return false
+func (m *Manager) antigravityQuotaRouting(providers []string, model string, enabled bool) (mixedRoute, canRebind bool) {
+	if !enabled {
+		return false, false
 	}
 	for _, provider := range providers {
 		if key := canonicalSchedulingProvider(provider); key != "" && key != "antigravity" && key != "mixed" {
-			return true
+			affinity, _ := m.Selector().(*SessionAffinitySelector)
+			return true, affinity == nil || !affinity.rebindNeverForModel(model)
 		}
 	}
-	return false
+	return false, false
 }
 
 // Keep mixed-route policy local so signed requests and single-provider routes
@@ -2280,8 +2281,8 @@ nextCredential:
 				}
 				action, okAction := matchRequestScopedErrorAction(auth, errExec, m.requestScopedErrorConfig(execCtx))
 				applyRequestScopedActionToResult(errExec, action, okAction, &result)
-				allowQuotaFailover := !homeMode && !isAntigravityKeepalive && m.canFailOverAntigravityQuota(providers, routeModel)
-				terminalAntigravityError := isAntigravityTerminalPolicyStopError(provider, errExec) || isAntigravityMixedRouteError(ctx, provider, errExec, allowQuotaFailover)
+				mixedAntigravityRoute, allowQuotaFailover := m.antigravityQuotaRouting(providers, routeModel, !homeMode && !isAntigravityKeepalive)
+				terminalAntigravityError := isAntigravityTerminalPolicyStopError(provider, errExec) || isAntigravityMixedRouteError(ctx, provider, errExec, mixedAntigravityRoute)
 				if okAction && !isRequestStopError(errExec) && !terminalAntigravityError && !isRequestScopedStop(action, okAction) {
 					errExec = wrapRequestScopedContinueError(errExec)
 				}
@@ -2641,8 +2642,8 @@ nextCredential:
 				// explicit 501 / unsupported-capability error. Record the failure
 				// for hooks and metrics without suspending a model that remains
 				// usable through the messages endpoint.
-				allowQuotaFailover := !homeMode && m.canFailOverAntigravityQuota(providers, routeModel)
-				terminalAntigravityError := isAntigravityTerminalPolicyStopError(provider, errExec) || isAntigravityMixedRouteError(ctx, provider, errExec, allowQuotaFailover)
+				mixedAntigravityRoute, allowQuotaFailover := m.antigravityQuotaRouting(providers, routeModel, !homeMode)
+				terminalAntigravityError := isAntigravityTerminalPolicyStopError(provider, errExec) || isAntigravityMixedRouteError(ctx, provider, errExec, mixedAntigravityRoute)
 				if okAction && !isRequestStopError(errExec) && !terminalAntigravityError && !isRequestScopedStop(action, okAction) {
 					errExec = wrapRequestScopedContinueError(errExec)
 				}
@@ -3197,7 +3198,8 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				}
 			}
 		}
-		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, !homeMode && !isAntigravityKeepalive && m.canFailOverAntigravityQuota(providers, routeModel), onHomeStreamAttempt)
+		mixedAntigravityRoute, allowQuotaFailover := m.antigravityQuotaRouting(providers, routeModel, !homeMode && !isAntigravityKeepalive)
+		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, mixedAntigravityRoute, allowQuotaFailover, onHomeStreamAttempt)
 		if errStream != nil {
 			errStream = markAttemptProvider(errStream, provider)
 			if statusCodeFromError(errStream) == http.StatusPaymentRequired && auth != nil {

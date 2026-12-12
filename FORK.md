@@ -18,8 +18,9 @@ This branch is based on CLIProxyAPI v8.1.22, commit `f54522960`.
    same request after Antigravity returns a hard quota 429. It records the
    cooldown and can rebind a session to Claude with quota-based session
    affinity. This covers messages, stream startup, and token counting.
-   Signed requests, Home mode, keepalives, Antigravity-only routes, and routes
-   with rebind set to `never` use upstream's credential rules. Explicit policy,
+   Signed requests, Home mode, keepalives, and Antigravity-only routes use
+   upstream's credential rules. Mixed routes with rebind set to `never`
+   return the quota error without switching providers. Explicit policy,
    invalid grant, and billing denials remain terminal in the mixed route. If
    the pool is exhausted, the final 429 reports its earliest reset.
 4. After a quota 429 allows failover, the proxy skips Antigravity accounts and
