@@ -40,6 +40,16 @@ type CooldownStateRecord struct {
 	CooldownSignals map[string]string `json:"cooldown_signals,omitempty"`
 	// IndependentCooldownSignals persists CooldownSignals for IndependentState.
 	IndependentCooldownSignals map[string]string `json:"independent_cooldown_signals,omitempty"`
+	// UsageLimitReached and UsageLimitReachedEvaluated persist whether the
+	// active quota cooldown originated from an explicit usage_limit_reached
+	// error so in-flight sibling errors or restarts cannot hide or misclassify it.
+	UsageLimitReached          bool `json:"usage_limit_reached,omitempty"`
+	UsageLimitReachedEvaluated bool `json:"usage_limit_reached_evaluated,omitempty"`
+	// IndependentUsageLimitReached and IndependentUsageLimitReachedEvaluated
+	// persist usage_limit_reached provenance for IndependentState beneath a
+	// credential_quota wrap.
+	IndependentUsageLimitReached          bool `json:"independent_usage_limit_reached,omitempty"`
+	IndependentUsageLimitReachedEvaluated bool `json:"independent_usage_limit_reached_evaluated,omitempty"`
 	// ForceCooldownUntil persists the exact outer ErrorCodeForceCooldown deadline
 	// (credQuotaForceUntil for wrapped model records, model/auth forceCooldownUntil otherwise),
 	// preventing longer ordinary extensions or sibling shadows from inflating it on restore.

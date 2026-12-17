@@ -1114,7 +1114,10 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 			claudeCooldown, claudeSignals := claudeCooldownMetadataForAuths(ctx, auths, func(candidate *Auth) string {
 				return m.selectionModelForAuth(candidate, routeModel)
 			}, now, clientHeaders...)
-			return nil, newModelCooldownErrorForCandidates(routeModel, providerForError, resetIn, lastCandidateErr, claudeCooldown, claudeSignals)
+			usageLimitReached := allUsageLimitReachedForAuths(auths, func(candidate *Auth) string {
+				return m.selectionModelForAuth(candidate, routeModel)
+			}, now)
+			return nil, newModelCooldownErrorForCandidates(routeModel, providerForError, resetIn, lastCandidateErr, claudeCooldown, claudeSignals).withUsageLimitMetadata(usageLimitReached, earliest)
 		}
 		if unauthorizedCount == len(auths) && len(auths) > 0 {
 			terminalCause := latestUnauthorizedCandidateError(auths)
@@ -1239,6 +1242,8 @@ func restoreModelCooldownErrorModel(err error, requestedModel string) error {
 		cooldownErr.claudeSignals,
 	)
 	restored.poolExhausted = cooldownErr.poolExhausted
+	restored.usageLimitReached = cooldownErr.usageLimitReached
+	restored.resetAt = cooldownErr.resetAt
 	return restored
 }
 

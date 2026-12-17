@@ -69,10 +69,12 @@ func (q *QuotaState) ClearObservationSignals() bool {
 // omitted so cooldown persistence and restore cannot replace a live snapshot.
 func cooldownFieldsOf(q QuotaState) QuotaState {
 	return QuotaState{
-		Exceeded:      q.Exceeded,
-		Reason:        q.Reason,
-		NextRecoverAt: q.NextRecoverAt,
-		BackoffLevel:  q.BackoffLevel,
+		Exceeded:                   q.Exceeded,
+		Reason:                     q.Reason,
+		NextRecoverAt:              q.NextRecoverAt,
+		BackoffLevel:               q.BackoffLevel,
+		usageLimitReached:          q.usageLimitReached,
+		usageLimitReachedEvaluated: q.usageLimitReachedEvaluated,
 	}
 }
 
@@ -89,6 +91,8 @@ func applyCooldownFields(dst *QuotaState, cooldown QuotaState) {
 	dst.BackoffLevel = cooldown.BackoffLevel
 	dst.cooldownSignals = maps.Clone(cooldown.cooldownSignals)
 	dst.cooldownEvaluated = cooldown.Exceeded || cooldown.cooldownEvaluated
+	dst.usageLimitReached = cooldown.Exceeded && cooldown.usageLimitReached
+	dst.usageLimitReachedEvaluated = cooldown.Exceeded && cooldown.usageLimitReachedEvaluated
 }
 
 func rejectedClaudeSignalsForCooldown(provider string, headers http.Header) map[string]string {

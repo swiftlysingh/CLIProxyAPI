@@ -378,6 +378,11 @@ type QuotaState struct {
 	// cooldown was recorded so out-of-order completions cannot overwrite them.
 	cooldownSignals   map[string]string
 	cooldownEvaluated bool
+	// usageLimitReached records whether the active quota cooldown originated
+	// from an explicit usage_limit_reached response so concurrent in-flight
+	// failures overwriting LastError cannot hide or misclassify it.
+	usageLimitReached          bool
+	usageLimitReachedEvaluated bool
 }
 
 // Clone returns an independent copy of the quota state.

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"maps"
@@ -115,6 +116,10 @@ type modelCooldownError struct {
 	// poolExhausted is true when selection found every eligible candidate in
 	// cooldown, as opposed to a cooldown reported for a single credential.
 	poolExhausted bool
+	// usageLimitReached is true when every eligible candidate in the pool is
+	// cooling down from an upstream usage_limit_reached error.
+	usageLimitReached bool
+	resetAt           time.Time
 }
 
 // NewModelCooldownError creates an error representing model-level cooldown.
@@ -146,6 +151,227 @@ func newModelCooldownErrorForCandidates(model, provider string, resetIn time.Dur
 		claudeSignals:  maps.Clone(claudeSignals),
 		poolExhausted:  true,
 	}
+}
+
+func (e *modelCooldownError) withUsageLimitMetadata(usageLimitReached bool, resetAt time.Time) *modelCooldownError {
+	if e == nil {
+		return nil
+	}
+	e.usageLimitReached = usageLimitReached
+	e.resetAt = resetAt
+	return e
+}
+
+func (e *modelCooldownError) resetAtUnix(resetSeconds int) int64 {
+	if e != nil && !e.resetAt.IsZero() {
+		return ceilUnixSeconds(e.resetAt)
+	}
+	return time.Now().Unix() + int64(resetSeconds)
+}
+
+func isUsageLimitReachedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	type responseBodyProvider interface {
+		ResponseBody() []byte
+	}
+	var bodyProvider responseBodyProvider
+	if errors.As(err, &bodyProvider) && bodyProvider != nil {
+		if body := bodyProvider.ResponseBody(); len(body) > 0 && isUsageLimitReachedText(string(body)) {
+			return true
+		}
+	}
+	return isUsageLimitReachedText(err.Error())
+}
+
+func isUsageLimitReachedText(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	jsonPart := raw
+	if !ojson.Valid(jsonPart) {
+		if idx := strings.Index(raw, ": {"); idx != -1 && idx < 50 {
+			jsonPart = strings.TrimSpace(raw[idx+2:])
+		}
+	}
+	if !ojson.Valid(jsonPart) {
+		return false
+	}
+	parsed := ojson.Parse(jsonPart)
+	for _, path := range []string{
+		"error.type", "error.code",
+		"type", "code",
+		"body.error.type", "body.error.code",
+		"response.error.type", "response.error.code",
+	} {
+		if strings.EqualFold(strings.TrimSpace(parsed.Get(path).String()), "usage_limit_reached") {
+			return true
+		}
+	}
+	return false
+}
+
+func stateHasUsageLimitReached(state *ModelState) bool {
+	if state == nil {
+		return false
+	}
+	if state.LastError != nil {
+		return isUsageLimitReachedError(state.LastError)
+	}
+	if strings.TrimSpace(state.StatusMessage) != "" {
+		return isUsageLimitReachedText(state.StatusMessage)
+	}
+	return false
+}
+
+func authHasUsageLimitReached(auth *Auth) bool {
+	if auth == nil {
+		return false
+	}
+	if auth.LastError != nil {
+		return isUsageLimitReachedError(auth.LastError)
+	}
+	if strings.TrimSpace(auth.StatusMessage) != "" {
+		return isUsageLimitReachedText(auth.StatusMessage)
+	}
+	return false
+}
+
+func quotaIsUsageLimitReached(quota QuotaState, fallback func() bool) bool {
+	if quota.usageLimitReachedEvaluated {
+		return quota.usageLimitReached
+	}
+	if fallback != nil {
+		return fallback()
+	}
+	return false
+}
+
+func modelStateIsActiveUsageLimit(state *ModelState, now time.Time) bool {
+	if state == nil || !state.Quota.Exceeded || !state.Quota.NextRecoverAt.After(now) {
+		return false
+	}
+	if state.NextRetryAfter.After(state.Quota.NextRecoverAt) {
+		return false
+	}
+	return quotaIsUsageLimitReached(state.Quota, func() bool {
+		return stateHasUsageLimitReached(state)
+	})
+}
+
+func governingActiveModelState(auth *Auth, model string, now time.Time) (*ModelState, blockReason, time.Time) {
+	if auth == nil || model == "" || len(auth.ModelStates) == 0 {
+		return nil, blockReasonNone, time.Time{}
+	}
+	modelKey := canonicalModelLookupKey(model)
+	var governing *ModelState
+	governingReason := blockReasonNone
+	var governingNext time.Time
+	for stateModel, state := range auth.ModelStates {
+		if state == nil || modelStateLookupKey(auth, stateModel) != modelKey {
+			continue
+		}
+		if state.Status == StatusDisabled {
+			return nil, blockReasonDisabled, time.Time{}
+		}
+		blocked, reason, next := availabilityBlock(state.Unavailable, state.Quota.Exceeded, state.NextRetryAfter, state.Quota.NextRecoverAt, now)
+		if !blocked {
+			continue
+		}
+		if next.IsZero() {
+			return state, reason, time.Time{}
+		}
+		if governing == nil || next.After(governingNext) || (next.Equal(governingNext) && reason == blockReasonCooldown) {
+			governing = state
+			governingReason = reason
+			governingNext = next
+		}
+	}
+	return governing, governingReason, governingNext
+}
+
+func isUsageLimitReachedCooldownForAuth(auth *Auth, model string, now time.Time) bool {
+	if auth == nil {
+		return false
+	}
+	activeState, activeReason, activeNext := governingActiveModelState(auth, model, now)
+	if activeReason == blockReasonDisabled {
+		return false
+	}
+
+	authForce := effectiveAuthForceUntil(auth)
+	authForceActive := authForce.After(now) && auth.NextRetryAfter.After(now)
+	credQuotaActive := auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)
+
+	// Match isAuthBlockedForModelWithOptions: a longer auth-wide forced cooldown
+	// outranks a shorter credential quota window.
+	if authForceActive && (!credQuotaActive || authForce.After(auth.Quota.NextRecoverAt)) {
+		if activeState != nil && activeNext.After(authForce) {
+			target := activeState
+			if target.credentialQuotaPropagated || target.Quota.Reason == "credential_quota" {
+				target = target.credentialQuotaShadow
+			}
+			return modelStateIsActiveUsageLimit(target, now)
+		}
+		if !auth.Quota.Exceeded || authForce.After(auth.Quota.NextRecoverAt) {
+			return false
+		}
+		return quotaIsUsageLimitReached(auth.Quota, func() bool {
+			return authHasUsageLimitReached(auth)
+		})
+	}
+
+	if credQuotaActive {
+		if activeState != nil && activeNext.After(auth.Quota.NextRecoverAt) {
+			target := activeState
+			if target.credentialQuotaPropagated || target.Quota.Reason == "credential_quota" {
+				target = target.credentialQuotaShadow
+			}
+			return modelStateIsActiveUsageLimit(target, now)
+		}
+		return quotaIsUsageLimitReached(auth.Quota, func() bool {
+			return authHasUsageLimitReached(auth)
+		})
+	}
+
+	if model != "" && len(auth.ModelStates) > 0 {
+		if activeState == nil || activeReason != blockReasonCooldown || !activeNext.After(now) {
+			return false
+		}
+		target := activeState
+		if target.credentialQuotaPropagated || target.Quota.Reason == "credential_quota" {
+			target = target.credentialQuotaShadow
+		}
+		return modelStateIsActiveUsageLimit(target, now)
+	}
+
+	if !auth.Quota.Exceeded || !auth.Quota.NextRecoverAt.After(now) || auth.NextRetryAfter.After(auth.Quota.NextRecoverAt) {
+		return false
+	}
+	return quotaIsUsageLimitReached(auth.Quota, func() bool {
+		return authHasUsageLimitReached(auth)
+	})
+}
+
+func allUsageLimitReachedForAuths(auths []*Auth, modelForAuth func(*Auth) string, now time.Time) bool {
+	if len(auths) == 0 {
+		return false
+	}
+	for _, auth := range auths {
+		if auth == nil {
+			return false
+		}
+		model := ""
+		if modelForAuth != nil {
+			model = modelForAuth(auth)
+		}
+		if !isUsageLimitReachedCooldownForAuth(auth, model, now) {
+			return false
+		}
+	}
+	return true
 }
 
 func isClaudeCooldownProvider(provider string) bool {
@@ -188,6 +414,11 @@ func (e *modelCooldownError) Error() string {
 		"model":         e.model,
 		"reset_time":    displayDuration.String(),
 		"reset_seconds": resetSeconds,
+	}
+	if e.poolExhausted && e.usageLimitReached && !e.claudeCooldown && resetSeconds > 0 {
+		errorBody["type"] = "usage_limit_reached"
+		errorBody["resets_at"] = e.resetAtUnix(resetSeconds)
+		errorBody["resets_in_seconds"] = resetSeconds
 	}
 	if e.provider != "" {
 		errorBody["provider"] = e.provider
@@ -1005,7 +1236,10 @@ func getAvailableAuthsWithPriorityModeForRequest(ctx context.Context, auths []*A
 			claudeCooldown, claudeSignals := claudeCooldownMetadataForAuths(ctx, auths, func(*Auth) string {
 				return model
 			}, now, clientHeaders...)
-			return nil, newModelCooldownErrorForCandidates(model, providerForError, resetIn, nil, claudeCooldown, claudeSignals)
+			usageLimitReached := allUsageLimitReachedForAuths(auths, func(*Auth) string {
+				return model
+			}, now)
+			return nil, newModelCooldownErrorForCandidates(model, providerForError, resetIn, nil, claudeCooldown, claudeSignals).withUsageLimitMetadata(usageLimitReached, earliest)
 		}
 		return nil, newAuthUnavailableError(earliest, now)
 	}
