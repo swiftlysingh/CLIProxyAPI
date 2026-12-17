@@ -762,6 +762,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 	var latestAuthErr error
 
 	allClaude := true
+	allUsageLimitReached := true
 	var earliestClaudeTime time.Time
 	var earliestClaudeID string
 	var earliestClaudeSignals map[string]string
@@ -783,6 +784,9 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 			earliest = localEarliest
 		}
 		if localTotal > 0 {
+			if !shard.usageLimitReachedSummaryLocked(model, now, predicate) {
+				allUsageLimitReached = false
+			}
 			localClaude, localClaudeEarliest, localClaudeID, localSignals := shard.claudeCooldownSummaryLocked(providerKey, model, now, predicate)
 			if !localClaude {
 				allClaude = false
@@ -830,7 +834,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 		if allClaude {
 			claudeSignals = earliestClaudeSignals
 		}
-		return newModelCooldownErrorForCandidates(model, "", resetIn, lastCandidateErr, allClaude, claudeSignals)
+		return newModelCooldownErrorForCandidates(model, "", resetIn, lastCandidateErr, allClaude, claudeSignals).withUsageLimitMetadata(allUsageLimitReached, earliest)
 	}
 	if unauthorizedCount == total {
 		terminalCause := latestAuthErr
@@ -1640,7 +1644,8 @@ func (m *modelScheduler) unavailableErrorLocked(provider, model string, predicat
 			resetIn = 0
 		}
 		claudeCooldown, _, _, claudeSignals := m.claudeCooldownSummaryLocked(provider, model, now, predicate)
-		return newModelCooldownErrorForCandidates(model, providerForError, resetIn, lastCandidateErr, claudeCooldown, claudeSignals)
+		usageLimitReached := m.usageLimitReachedSummaryLocked(model, now, predicate)
+		return newModelCooldownErrorForCandidates(model, providerForError, resetIn, lastCandidateErr, claudeCooldown, claudeSignals).withUsageLimitMetadata(usageLimitReached, earliest)
 	}
 	if unauthorizedCount == total {
 		terminalCause := authErr
@@ -1754,6 +1759,30 @@ func (m *modelScheduler) availabilitySummaryLocked(predicate func(*scheduledAuth
 		}
 	}
 	return total, cooldownCount, unauthorizedCount, earliest
+}
+
+func (m *modelScheduler) usageLimitReachedSummaryLocked(model string, now time.Time, predicate func(*scheduledAuth) bool) bool {
+	if m == nil {
+		return false
+	}
+	matched := 0
+	for _, entry := range m.entries {
+		if predicate != nil && !predicate(entry) {
+			continue
+		}
+		matched++
+		if entry == nil || entry.auth == nil || entry.state != scheduledStateCooldown {
+			return false
+		}
+		checkModel := model
+		if existingModelState(entry.auth, checkModel) == nil && m.modelKey != "" {
+			checkModel = m.modelKey
+		}
+		if !isUsageLimitReachedCooldownForAuth(entry.auth, checkModel, now) {
+			return false
+		}
+	}
+	return matched > 0
 }
 
 func (m *modelScheduler) claudeCooldownSummaryLocked(fallbackProvider, model string, now time.Time, predicate func(*scheduledAuth) bool) (bool, time.Time, string, map[string]string) {

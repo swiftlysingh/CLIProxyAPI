@@ -33,6 +33,14 @@ This branch is based on CLIProxyAPI v8.1.22, commit `f54522960`.
    higher-priority Antigravity as soon as Antigravity can be tried again. If
    Antigravity still reports quota exhaustion, the request falls back to Claude
    and respects the new cooldown.
+7. When every eligible credential for a model is cooling down from an upstream
+   `usage_limit_reached` error (upstream issue #6646), `modelCooldownError`
+   keeps `code: "model_cooldown"` and adds `type: "usage_limit_reached"`,
+   `resets_at`, and `resets_in_seconds` for the earliest pool recovery so Codex
+   clients fail fast with `usageLimitExceeded` and surface the reset time to T3
+   Code instead of stalling on retries. On the first exhausting 429,
+   `poolCooldownTerminalError` also rewrites existing `resets_at` and
+   `resets_in_seconds` fields to the pool's earliest deadline.
 
 Known gaps inherited from v8.1.9: the handler's stream startup retry treats a
 429 or 403 that Antigravity sends after startup as retryable. Where failover is

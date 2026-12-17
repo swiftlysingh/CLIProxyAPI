@@ -338,6 +338,12 @@ func mergeRuntimeCooldownSaveDelta(target, before, after *Auth, preserveConcurre
 	if after.Quota.cooldownEvaluated != before.Quota.cooldownEvaluated && (!preserveConcurrent || target.Quota.cooldownEvaluated == before.Quota.cooldownEvaluated) {
 		target.Quota.cooldownEvaluated = after.Quota.cooldownEvaluated
 	}
+	if after.Quota.usageLimitReached != before.Quota.usageLimitReached && (!preserveConcurrent || target.Quota.usageLimitReached == before.Quota.usageLimitReached) {
+		target.Quota.usageLimitReached = after.Quota.usageLimitReached
+	}
+	if after.Quota.usageLimitReachedEvaluated != before.Quota.usageLimitReachedEvaluated && (!preserveConcurrent || target.Quota.usageLimitReachedEvaluated == before.Quota.usageLimitReachedEvaluated) {
+		target.Quota.usageLimitReachedEvaluated = after.Quota.usageLimitReachedEvaluated
+	}
 	if (before.Unavailable || before.Quota.Exceeded) &&
 		after.Unavailable == before.Unavailable &&
 		after.NextRetryAfter.Equal(before.NextRetryAfter) &&

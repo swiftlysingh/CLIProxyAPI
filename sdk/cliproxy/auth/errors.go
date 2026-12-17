@@ -3,6 +3,7 @@ package auth
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -433,11 +434,66 @@ type poolCooldownTerminalError struct {
 	deadline time.Time
 }
 
+func ceilUnixSeconds(t time.Time) int64 {
+	if t.Nanosecond() > 0 {
+		return t.Truncate(time.Second).Add(time.Second).Unix()
+	}
+	return t.Unix()
+}
+
+func rewritePoolCooldownResetFields(raw string, deadline time.Time, remaining time.Duration) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !ojson.Valid(trimmed) {
+		return raw
+	}
+	prefixes := []string{"error.", "", "body.error.", "response.error."}
+	var resetsAtPaths []string
+	var resetsInPaths []string
+	for _, prefix := range prefixes {
+		atPath := prefix + "resets_at"
+		if node := ojson.Get(trimmed, atPath); node.Exists() && node.Type == ojson.Number {
+			resetsAtPaths = append(resetsAtPaths, atPath)
+		}
+		inPath := prefix + "resets_in_seconds"
+		if node := ojson.Get(trimmed, inPath); node.Exists() && node.Type == ojson.Number {
+			resetsInPaths = append(resetsInPaths, inPath)
+		}
+	}
+	if len(resetsAtPaths) == 0 && len(resetsInPaths) == 0 {
+		return raw
+	}
+	doc := ojson.NewDocString(trimmed)
+	resetsAt := ceilUnixSeconds(deadline)
+	for _, path := range resetsAtPaths {
+		if errSet := doc.Set(path, resetsAt); errSet != nil {
+			return raw
+		}
+	}
+	resetSeconds := int64(math.Ceil(remaining.Seconds()))
+	if resetSeconds < 1 {
+		resetSeconds = 1
+	}
+	for _, path := range resetsInPaths {
+		if errSet := doc.Set(path, resetSeconds); errSet != nil {
+			return raw
+		}
+	}
+	return doc.String()
+}
+
 func (e *poolCooldownTerminalError) Error() string {
 	if e == nil || e.cause == nil {
 		return ""
 	}
-	return e.cause.Error()
+	raw := e.cause.Error()
+	if e.deadline.IsZero() {
+		return raw
+	}
+	remaining := time.Until(e.deadline)
+	if remaining <= 0 {
+		return raw
+	}
+	return rewritePoolCooldownResetFields(raw, e.deadline, remaining)
 }
 
 func (e *poolCooldownTerminalError) Unwrap() error {
