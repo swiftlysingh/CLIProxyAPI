@@ -184,22 +184,110 @@ func TestPoolCooldownForModelDescribesClaudeLimitOnlyWhenEveryCandidateCools(t *
 		}
 	})
 
-	t.Run("mixed providers", func(t *testing.T) {
+	// Fork: a mixed route reports a Claude usage limit only when the other provider
+	// is out of quota too, never for its per-minute rate limits.
+	t.Run("mixed providers with the other side out of quota", func(t *testing.T) {
 		const model = "pool-headers-mixed"
 		manager := newPoolHeadersManager(t, model,
 			&Auth{ID: "pool-headers-mixed-claude", Provider: "claude", Status: StatusActive},
 			&Auth{ID: "pool-headers-mixed-codex", Provider: "codex", Status: StatusActive},
 		)
 		markClaudeUsageLimit(t, manager, "pool-headers-mixed-claude", "claude", model, true)
-		markClaudeUsageLimit(t, manager, "pool-headers-mixed-codex", "codex", model, true)
+		markQuotaCooldown(t, manager, "pool-headers-mixed-codex", "codex", model, time.Hour)
+
+		pool := manager.poolCooldownForModelAt(context.Background(), []string{"claude", "codex"}, model, cliproxyexecutor.Options{}, time.Now())
+		if !pool.ok || !pool.claudeCooldown {
+			t.Fatalf("pool = %+v, want a Claude usage limit for a mixed pool out of quota", pool)
+		}
+		// The other provider recovers first, so no Claude account's window applies.
+		if len(pool.claudeSignals) != 0 {
+			t.Fatalf("claudeSignals = %v, want none when the earliest recovery is not a Claude account", pool.claudeSignals)
+		}
+		if wait := time.Until(pool.earliest); wait > time.Hour || wait < 59*time.Minute {
+			t.Fatalf("earliest in %v, want the other provider's 1h recovery", wait)
+		}
+	})
+
+	t.Run("mixed providers with a per-minute rate limit", func(t *testing.T) {
+		const model = "pool-headers-mixed-short"
+		manager := newPoolHeadersManager(t, model,
+			&Auth{ID: "pool-headers-mixed-short-claude", Provider: "claude", Status: StatusActive},
+			&Auth{ID: "pool-headers-mixed-short-codex", Provider: "codex", Status: StatusActive},
+		)
+		markClaudeUsageLimit(t, manager, "pool-headers-mixed-short-claude", "claude", model, true)
+		markQuotaCooldown(t, manager, "pool-headers-mixed-short-codex", "codex", model, time.Minute)
 
 		pool := manager.poolCooldownForModelAt(context.Background(), []string{"claude", "codex"}, model, cliproxyexecutor.Options{}, time.Now())
 		if !pool.ok {
 			t.Fatalf("pool = %+v, want a pool cooldown", pool)
 		}
 		if pool.claudeCooldown {
-			t.Fatalf("pool = %+v, want no Claude usage limit for a mixed-provider pool", pool)
+			t.Fatalf("pool = %+v, want no Claude usage limit while the pool recovers within a minute", pool)
 		}
+	})
+
+	t.Run("no Claude candidate", func(t *testing.T) {
+		const model = "pool-headers-codex-only"
+		manager := newPoolHeadersManager(t, model,
+			&Auth{ID: "pool-headers-codex-only-a", Provider: "codex", Status: StatusActive},
+		)
+		markQuotaCooldown(t, manager, "pool-headers-codex-only-a", "codex", model, time.Hour)
+
+		pool := manager.poolCooldownForModelAt(context.Background(), []string{"codex"}, model, cliproxyexecutor.Options{}, time.Now())
+		if !pool.ok {
+			t.Fatalf("pool = %+v, want a pool cooldown", pool)
+		}
+		if pool.claudeCooldown {
+			t.Fatalf("pool = %+v, want no Claude usage limit without a Claude account", pool)
+		}
+	})
+}
+
+// Fork: the follow-up 429 for a mixed route comes from the scheduler's
+// per-provider shards and must apply the same rule as the pool scan.
+func TestMixedSchedulerCooldownReportsClaudeLimitOnlyWhenOtherProviderIsOutOfQuota(t *testing.T) {
+	cases := []struct {
+		name      string
+		otherWait time.Duration
+		want      bool
+	}{
+		{name: "other provider out of quota", otherWait: time.Hour, want: true},
+		{name: "other provider on a per-minute rate limit", otherWait: time.Minute, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			model := "pool-headers-sched-" + strconv.FormatInt(int64(tc.otherWait/time.Second), 10)
+			manager := newPoolHeadersManager(t, model,
+				&Auth{ID: model + "-claude", Provider: "claude", Status: StatusActive},
+				&Auth{ID: model + "-codex", Provider: "codex", Status: StatusActive},
+			)
+			markClaudeUsageLimit(t, manager, model+"-claude", "claude", model, true)
+			markQuotaCooldown(t, manager, model+"-codex", "codex", model, tc.otherWait)
+
+			_, _, errPick := manager.scheduler.pickMixed(context.Background(), []string{"claude", "codex"}, model, cliproxyexecutor.Options{}, nil)
+			var cooldown *modelCooldownError
+			if !errors.As(errPick, &cooldown) {
+				t.Fatalf("pickMixed error = %v, want a model cooldown", errPick)
+			}
+			if cooldown.claudeCooldown != tc.want {
+				t.Fatalf("claudeCooldown = %v, want %v", cooldown.claudeCooldown, tc.want)
+			}
+			if tc.want && len(cooldown.claudeSignals) != 0 {
+				t.Fatalf("claudeSignals = %v, want none when the other provider recovers first", cooldown.claudeSignals)
+			}
+		})
+	}
+}
+
+func markQuotaCooldown(t *testing.T, manager *Manager, authID, provider, model string, retryDelay time.Duration) {
+	t.Helper()
+	manager.MarkResult(context.Background(), Result{
+		AuthID:     authID,
+		Provider:   provider,
+		Model:      model,
+		Success:    false,
+		RetryAfter: &retryDelay,
+		Error:      &Error{Message: "rate_limit_exceeded", HTTPStatus: http.StatusTooManyRequests},
 	})
 }
 
