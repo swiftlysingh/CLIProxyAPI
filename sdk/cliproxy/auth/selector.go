@@ -192,6 +192,9 @@ func (e *modelCooldownError) Error() string {
 			errorBody["message"] = message
 		}
 	}
+	if limit, ok := e.codexUsageLimit(); ok {
+		limit.addBodyFields(errorBody)
+	}
 	payload := map[string]any{"error": errorBody}
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -776,16 +779,32 @@ func claudeCooldownMetadataForAuths(ctx context.Context, auths []*Auth, modelFor
 	var earliestAuth *Auth
 	var earliestSignals map[string]string
 	var earliestNext time.Time
+	claudeSeen := false
 	for _, candidate := range auths {
+		if candidate == nil {
+			return false, nil
+		}
 		checkModel := ""
 		if modelForAuth != nil {
 			checkModel = modelForAuth(candidate)
 		}
-		okClaude, signals := claudeUnifiedCooldownForAuth(candidate, checkModel, now)
-		if !okClaude {
-			return false, nil
-		}
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, clientHeaders...)
+		var signals map[string]string
+		if executorKeyFromAuth(candidate) != "claude" {
+			// Fork: a mixed route (for example an Antigravity alias of a Claude model)
+			// still reports a Claude usage limit when the other provider is out of
+			// quota too. Short cooldowns stay retryable, as with Codex usage limits.
+			if !blocked || reason != blockReasonCooldown || next.Sub(now) < mixedPoolQuotaMinCooldown || isCloudflareCooldown(candidate, checkModel) {
+				return false, nil
+			}
+		} else {
+			okClaude, claudeSignals := claudeUnifiedCooldownForAuth(candidate, checkModel, now)
+			if !okClaude {
+				return false, nil
+			}
+			claudeSeen = true
+			signals = claudeSignals
+		}
 		if blocked && reason == blockReasonCooldown && next.After(now) {
 			if earliestAuth == nil || next.Before(earliestNext) || (next.Equal(earliestNext) && candidate.ID < earliestAuth.ID) {
 				earliestAuth = candidate
@@ -794,10 +813,22 @@ func claudeCooldownMetadataForAuths(ctx context.Context, auths []*Auth, modelFor
 			}
 		}
 	}
-	if earliestAuth == nil {
+	if earliestAuth == nil || !claudeSeen {
 		return false, nil
 	}
 	return true, earliestSignals
+}
+
+// mixedPoolQuotaMinCooldown matches codexUsageLimitMinCooldown so per-minute
+// rate limits on the non-Claude side never read as a usage limit.
+const mixedPoolQuotaMinCooldown = codexUsageLimitMinCooldown
+
+func isCloudflareCooldown(auth *Auth, model string) bool {
+	if strings.EqualFold(strings.TrimSpace(auth.Quota.Reason), "cloudflare challenge") {
+		return true
+	}
+	state := existingModelState(auth, model)
+	return state != nil && strings.EqualFold(strings.TrimSpace(state.Quota.Reason), "cloudflare challenge")
 }
 
 func authPriority(auth *Auth) int {

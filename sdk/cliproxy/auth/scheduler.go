@@ -726,6 +726,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 	var latestAuthErr error
 
 	allClaude := true
+	nonClaudeQuota := false
 	var earliestClaudeTime time.Time
 	var earliestClaudeID string
 	var earliestClaudeSignals map[string]string
@@ -751,7 +752,12 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 		if localTotal > 0 {
 			localClaude, localClaudeEarliest, localClaudeID, localSignals := shard.claudeCooldownSummaryLocked(providerKey, model, now, predicate)
 			if !localClaude {
-				allClaude = false
+				// Fork: another provider that is out of quota keeps the mixed pool a usage limit.
+				if shard.nonClaudeQuotaCooldownLocked(model, now, predicate) {
+					nonClaudeQuota = true
+				} else {
+					allClaude = false
+				}
 			} else if allClaude && !localClaudeEarliest.IsZero() {
 				if earliestClaudeTime.IsZero() || localClaudeEarliest.Before(earliestClaudeTime) || (localClaudeEarliest.Equal(earliestClaudeTime) && localClaudeID < earliestClaudeID) {
 					earliestClaudeTime = localClaudeEarliest
@@ -793,7 +799,14 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 			resetIn = 0
 		}
 		var claudeSignals map[string]string
-		if allClaude {
+		if allClaude && nonClaudeQuota {
+			// Fork: a mixed pool needs a Claude usage limit too, and when the other
+			// provider recovers first no Claude account's window applies.
+			allClaude = !earliestClaudeTime.IsZero()
+			if allClaude && !earliest.Before(earliestClaudeTime) {
+				claudeSignals = earliestClaudeSignals
+			}
+		} else if allClaude {
 			claudeSignals = earliestClaudeSignals
 		}
 		return newModelCooldownErrorForCandidates(model, "", resetIn, lastCandidateErr, allClaude, claudeSignals)
@@ -1812,6 +1825,29 @@ func (m *modelScheduler) claudeCooldownSummaryLocked(fallbackProvider, model str
 		return false, time.Time{}, "", nil
 	}
 	return true, earliest, earliestID, earliestSignals
+}
+
+// nonClaudeQuotaCooldownLocked reports whether every matched entry is a
+// non-Claude credential cooling down long enough to count as out of quota,
+// using the same rule as claudeCooldownMetadataForAuths.
+func (m *modelScheduler) nonClaudeQuotaCooldownLocked(model string, now time.Time, predicate func(*scheduledAuth) bool) bool {
+	if m == nil {
+		return false
+	}
+	matched := 0
+	for _, entry := range m.entries {
+		if predicate != nil && !predicate(entry) {
+			continue
+		}
+		matched++
+		if entry == nil || entry.auth == nil || executorKeyFromAuth(entry.auth) == "claude" {
+			return false
+		}
+		if entry.state != scheduledStateCooldown || entry.nextRetryAt.Sub(now) < mixedPoolQuotaMinCooldown || isCloudflareCooldown(entry.auth, model) {
+			return false
+		}
+	}
+	return matched > 0
 }
 
 // rebuildIndexesLocked reconstructs ready and blocked views from the current entry map.

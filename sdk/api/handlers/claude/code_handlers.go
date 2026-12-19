@@ -611,6 +611,11 @@ func (h *ClaudeCodeAPIHandler) toClaudeErrorWithResolvedStatus(msg *interfaces.E
 	if rawStatus == http.StatusTooManyRequests && errCause != nil {
 		var cooldown interface{ IsModelCooldown() bool }
 		if errors.As(errCause, &cooldown) && cooldown != nil && cooldown.IsModelCooldown() {
+			// The cooldown body may carry Codex's usage_limit_reached type; Messages clients expect rate_limit_error.
+			// A configured cooldown status code keeps the type derived from that status.
+			if !statusOverridden {
+				errType = "rate_limit_error"
+			}
 			if seconds, errParse := strconv.ParseInt(retryAfter, 10, 64); errParse == nil && seconds > 0 {
 				delay := retryAfter + "s"
 				if seconds <= (1<<63-1)/int64(time.Second) {

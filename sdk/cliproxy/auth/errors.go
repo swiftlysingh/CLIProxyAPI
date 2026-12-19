@@ -784,13 +784,55 @@ func (e *authUnavailableError) Headers() http.Header {
 type poolCooldownTerminalError struct {
 	cause    error
 	deadline time.Time
+	// claudeCooldown and claudeSignals are set when every candidate is in a
+	// Claude unified rate-limit cooldown; see claudeCooldownMetadataForAuths.
+	claudeCooldown bool
+	claudeSignals  map[string]string
 }
 
 func (e *poolCooldownTerminalError) Error() string {
 	if e == nil || e.cause == nil {
 		return ""
 	}
-	return e.cause.Error()
+	body := e.cause.Error()
+	if now := time.Now(); !e.deadline.IsZero() && e.deadline.After(now) {
+		return rewritePoolDeadlineResetFields(body, e.deadline, now)
+	}
+	return body
+}
+
+// rewritePoolDeadlineResetFields makes the upstream reset hints in a JSON error
+// body agree with the pool's earliest recovery deadline. Only fields that
+// already exist are changed; any parse problem returns body unchanged.
+func rewritePoolDeadlineResetFields(body string, deadline, now time.Time) string {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || !ojson.Valid(trimmed) {
+		return body
+	}
+	remaining := deadline.Sub(now)
+	resetsIn := int64(remaining / time.Second)
+	if remaining%time.Second != 0 {
+		// Round up to match the Retry-After header.
+		resetsIn++
+	}
+	doc := ojson.NewDocString(trimmed)
+	changed := false
+	if doc.Get("error.resets_at").Exists() {
+		if errSet := doc.Set("error.resets_at", deadline.Unix()); errSet != nil {
+			return body
+		}
+		changed = true
+	}
+	if doc.Get("error.resets_in_seconds").Exists() {
+		if errSet := doc.Set("error.resets_in_seconds", resetsIn); errSet != nil {
+			return body
+		}
+		changed = true
+	}
+	if !changed {
+		return body
+	}
+	return doc.String()
 }
 
 func (e *poolCooldownTerminalError) Unwrap() error {
@@ -845,6 +887,33 @@ func (e *poolCooldownTerminalError) SafeResponseHeaders() http.Header {
 
 func (e *poolCooldownTerminalError) Headers() http.Header {
 	if e == nil || e.cause == nil {
+		return nil
+	}
+	headers := e.causeHeaders()
+	// The pool owns Retry-After, so Anthropic-Ratelimit-Unified-* headers from
+	// the last attempt would describe one credential, not the pool. Drop them
+	// and, when every candidate is in a Claude unified cooldown, describe the
+	// pool the way the cooldown 429s that follow do, with a reset that matches
+	// Retry-After.
+	pooled := make(http.Header, len(headers))
+	for key, values := range headers {
+		if strings.HasPrefix(strings.ToLower(key), "anthropic-ratelimit-unified-") {
+			continue
+		}
+		pooled[key] = append([]string(nil), values...)
+	}
+	if remaining := time.Until(e.deadline); e.claudeCooldown && remaining > 0 {
+		newModelCooldownErrorForCandidates("", "claude", remaining, nil, true, e.claudeSignals).appendClaudeUnifiedHeaders(pooled)
+	}
+	if len(pooled) == 0 {
+		return nil
+	}
+	return pooled
+}
+
+// causeHeaders returns the first non-empty headers the wrapped error carries.
+func (e *poolCooldownTerminalError) causeHeaders() http.Header {
+	if e == nil {
 		return nil
 	}
 	for cur := e.cause; cur != nil; cur = errors.Unwrap(cur) {
