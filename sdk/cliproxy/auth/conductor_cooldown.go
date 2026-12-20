@@ -384,6 +384,7 @@ func (m *Manager) restoreCooldownRecordLocked(record CooldownStateRecord, now ti
 	}
 
 	if model == "" {
+		quota.codexLimit = restoredCodexQuotaLimit(auth, record, now)
 		auth.Unavailable = true
 		auth.Status = StatusError
 		auth.NextRetryAfter = record.NextRetryAfter
@@ -739,7 +740,7 @@ func cooldownStateRecordsEqual(a, b []CooldownStateRecord) bool {
 }
 
 func cooldownStateRecordEqual(a, b CooldownStateRecord) bool {
-	if a.CredentialQuotaPropagated != b.CredentialQuotaPropagated {
+	if a.CredentialQuotaPropagated != b.CredentialQuotaPropagated || !equalCodexQuotaLimit(a.CodexLimit, b.CodexLimit) {
 		return false
 	}
 	if a.Provider != b.Provider ||
@@ -801,6 +802,7 @@ func authCooldownStateRecord(auth *Auth, now time.Time) (CooldownStateRecord, bo
 		NextRetryAfter: auth.NextRetryAfter,
 		Reason:         cooldownReason(auth.StatusMessage, auth.Quota, auth.LastError),
 		Quota:          cooldownFieldsOf(auth.Quota),
+		CodexLimit:     auth.Quota.codexLimit.clone(),
 		LastError:      cloneError(auth.LastError),
 		UpdatedAt:      auth.UpdatedAt,
 	}, true
@@ -1238,6 +1240,9 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 										auth.Quota.NextRecoverAt.After(authNext) {
 										authNext = auth.Quota.NextRecoverAt
 									}
+									if strings.EqualFold(auth.Provider, "codex") {
+										recordCodexQuotaLimit(auth, result.Error, responseHeaders, now)
+									}
 									auth.Quota.Exceeded = true
 									auth.Quota.Reason = "credential_quota"
 									auth.Quota.NextRecoverAt = authNext
@@ -1331,6 +1336,9 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 					disableCooling = false
 				}
 				if !wasTerminalUnauthorized {
+					if auth.Quota.codexLimit != nil {
+						auth.Quota.codexLimit = &codexQuotaLimit{}
+					}
 					applyAuthFailureState(auth, result.Error, result.RetryAfter, now, disableCooling)
 					auth.cooldownRecordedSeq = m.currentExecutionSeq()
 				}
@@ -1753,6 +1761,7 @@ func updateAggregatedAvailability(auth *Auth, now time.Time) {
 		auth.Unavailable = true
 		return
 	}
+	auth.Quota.codexLimit = nil
 	if len(auth.ModelStates) == 0 {
 		clearAggregatedAvailability(auth)
 		return
@@ -1865,10 +1874,7 @@ func clearAuthStateOnSuccess(auth *Auth, now time.Time) {
 	auth.Unavailable = false
 	auth.Status = StatusActive
 	auth.StatusMessage = ""
-	auth.Quota.Exceeded = false
-	auth.Quota.Reason = ""
-	auth.Quota.NextRecoverAt = time.Time{}
-	auth.Quota.BackoffLevel = 0
+	applyCooldownFields(&auth.Quota, QuotaState{})
 	auth.LastError = nil
 	auth.NextRetryAfter = time.Time{}
 	auth.cooldownRecordedSeq = 0

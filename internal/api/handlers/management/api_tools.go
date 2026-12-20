@@ -141,6 +141,10 @@ func (h *Handler) APICall(c *gin.Context) {
 		reqHeaders = map[string]string{}
 	}
 
+	observeCodexQuota := c.GetBool(ConfigV8ContextKey) && method == http.MethodGet &&
+		urlStr == codexUsageURL && body.Data == "" && requestProxyURL == "" &&
+		isCodexQuotaRequest(auth, reqHeaders)
+
 	var hostOverride string
 	var token string
 	var tokenResolved bool
@@ -215,6 +219,11 @@ func (h *Handler) APICall(c *gin.Context) {
 	}
 	httpClient.Transport = h.apiCallTransport(auth, requestProxyURL)
 
+	var observedAt time.Time
+	if observeCodexQuota {
+		req.Header.Set("Cache-Control", "no-cache")
+		observedAt = time.Now()
+	}
 	resp, errDo := httpClient.Do(req)
 	if errDo != nil {
 		log.WithError(errDo).Debug("management APICall request failed")
@@ -231,6 +240,10 @@ func (h *Handler) APICall(c *gin.Context) {
 	if errReadAll != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read response"})
 		return
+	}
+
+	if observeCodexQuota && isFreshCodexQuotaResponse(resp, observedAt) {
+		h.authManager.ReconcileCodexQuota(c.Request.Context(), auth, respBody, observedAt)
 	}
 
 	c.JSON(http.StatusOK, apiCallResponse{

@@ -354,12 +354,14 @@ type QuotaState struct {
 	// expired watermark cannot linger after the response that produced it.
 	// Cooldown transitions must use applyCooldownFields so they cannot replace
 	// this snapshot.
-	Signals map[string]string `json:"signals,omitempty"`
+	Signals    map[string]string `json:"signals,omitempty"`
+	codexLimit *codexQuotaLimit
 }
 
 // Clone returns an independent copy of the quota state.
 func (q QuotaState) Clone() QuotaState {
 	copyQuota := q
+	copyQuota.codexLimit = q.codexLimit.clone()
 	if len(q.Signals) > 0 {
 		copyQuota.Signals = make(map[string]string, len(q.Signals))
 		for key, value := range q.Signals {

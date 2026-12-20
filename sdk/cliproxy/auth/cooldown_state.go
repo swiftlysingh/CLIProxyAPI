@@ -33,7 +33,13 @@ type CooldownStateRecord struct {
 	IndependentState *ModelState `json:"independent_state,omitempty"`
 	// CredentialQuotaPropagated preserves wrap provenance for models that
 	// carry no independent layer (e.g. the reporting model itself).
-	CredentialQuotaPropagated bool `json:"credential_quota_propagated,omitempty"`
+	CredentialQuotaPropagated bool             `json:"credential_quota_propagated,omitempty"`
+	CodexLimit                *codexQuotaLimit `json:"codex_limit,omitempty"`
+	// The deployed fork wrote these fields before it recorded the limit identity.
+	UsageLimitReached           bool      `json:"usage_limit_reached,omitempty"`
+	UsageLimitReachedEvaluated  bool      `json:"usage_limit_reached_evaluated,omitempty"`
+	CredentialRetryAfter        time.Time `json:"credential_retry_after,omitzero"`
+	CredQuotaForceCooldownUntil time.Time `json:"cred_quota_force_cooldown_until,omitzero"`
 }
 
 // CooldownStateStore persists runtime cooldown state independently from auth tokens.
