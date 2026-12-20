@@ -68,6 +68,7 @@ func (q *QuotaState) ClearObservationSignals() bool {
 // omitted so cooldown persistence and restore cannot replace a live snapshot.
 func cooldownFieldsOf(q QuotaState) QuotaState {
 	return QuotaState{
+		codexLimit:    q.codexLimit,
 		Exceeded:      q.Exceeded,
 		Reason:        q.Reason,
 		NextRecoverAt: q.NextRecoverAt,
@@ -82,6 +83,7 @@ func applyCooldownFields(dst *QuotaState, cooldown QuotaState) {
 	if dst == nil {
 		return
 	}
+	dst.codexLimit = cooldown.codexLimit
 	dst.Exceeded = cooldown.Exceeded
 	dst.Reason = cooldown.Reason
 	dst.NextRecoverAt = cooldown.NextRecoverAt
